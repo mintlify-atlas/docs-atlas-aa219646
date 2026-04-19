@@ -1,0 +1,431 @@
+---
+title: "createOperator and createStatefulOperator reference"
+description: "API reference for building reusable, type-safe pipeline stages with createOperator, createStatefulOperator, fromStreamPair, and fromObservableOperator."
+---
+
+Custom operators let you encapsulate stream transformation logic into reusable pipeline stages that compose cleanly with `pipe()`. The library provides two builder functions—`createOperator` for stateless transforms and `createStatefulOperator` for transforms that need per-subscription memory—plus two adapter functions for integrating Web Streams platform transforms and foreign Observable operators. All four follow the same `Operator<In, Out>` contract: a function from `ReadableStream<In>` to `ReadableStream<Out>`.
+
+## `createOperator<T, R>()`
+
+```typescript
+function createOperator<T, R>(
+  options: TransformFunctionOptions<T, R> & { errorMode?: 'pass-through' }
+): Operator<T, R | ObservableError>
+
+function createOperator<T, R>(
+  options: TransformFunctionOptions<T, R> & { errorMode: 'ignore' }
+): Operator<T, Exclude<R, ObservableError>>
+
+function createOperator<T, R>(
+  options: TransformFunctionOptions<T, R> & { errorMode: 'throw' }
+): Operator<T, Exclude<R, ObservableError>>
+
+function createOperator<T, R>(
+  options: TransformFunctionOptions<T, R> & { errorMode: 'manual' }
+): Operator<T, R>
+```
+
+Creates a stateless stream operator backed by a `TransformStream`. The `transform` callback is called once per chunk. Error handling is compiled from `errorMode` before the stream starts, so there is zero branching overhead on the hot path.
+
+### Options
+
+<ParamField path="options.name" type="string">
+  Human-readable label for the operator. Used in `ObservableError.operator` field values when errors are wrapped, making pipeline failures easier to trace. Defaults to `"unknown"`.
+</ParamField>
+
+<ParamField path="options.errorMode" type="'pass-through' | 'ignore' | 'throw' | 'manual'" default="'pass-through'">
+  Controls what happens when `transform`, `start`, or `flush` throw.
+
+  - **`'pass-through'`** — The error is wrapped as an `ObservableError` and enqueued as a regular value. The stream continues. Incoming `ObservableError` values bypass the `transform` callback and are forwarded unchanged.
+  - **`'ignore'`** — Errors and incoming `ObservableError` values are silently dropped. The stream continues.
+  - **`'throw'`** — The stream terminates immediately via `controller.error()`. Incoming `ObservableError` values also terminate the stream.
+  - **`'manual'`** — No automatic error handling. You are responsible for all try/catch logic inside the callback. Uncaught throws bubble up and error the underlying `TransformStream`.
+</ParamField>
+
+<ParamField path="options.transform" type="(chunk: T, controller: TransformStreamDefaultController<R>) => void | Promise<void>" required>
+  Called for each incoming chunk. Use `controller.enqueue(value)` to emit output. You may enqueue zero, one, or many values per call. The function may be `async`.
+</ParamField>
+
+<ParamField path="options.flush" type="(controller: TransformStreamDefaultController<R>) => void | Promise<void>">
+  Called once when the source stream closes normally. Use it to flush any remaining buffered output before the stream ends.
+</ParamField>
+
+<ParamField path="options.start" type="(controller: TransformStreamDefaultController<R>) => void | Promise<void>">
+  Called once when the `TransformStream` is first created, before any chunks arrive. Use it to enqueue a preamble value or perform one-time setup.
+</ParamField>
+
+<ParamField path="options.cancel" type="(reason?: unknown) => void | Promise<void>">
+  Called when a downstream consumer cancels the stream before it completes naturally. Release timers, subscriptions, or other held resources here.
+</ParamField>
+
+### Returns
+
+`Operator<T, R | ObservableError>` (or narrower types for non-`pass-through` modes). An operator is a plain function `(source: ReadableStream<T>) => ReadableStream<R>` and can be passed directly to `pipe()`.
+
+### Examples
+
+<CodeGroup>
+
+```typescript Stateless map (pass-through)
+import { createOperator } from '@okikio/observables/helpers';
+import { pipe, Observable } from '@okikio/observables';
+
+const double = createOperator<number, number>({
+  name: 'double',
+  transform(value, controller) {
+    controller.enqueue(value * 2);
+  },
+});
+
+pipe(
+  Observable.from([1, 2, 3]),
+  double,
+).subscribe(console.log);
+// 2
+// 4
+// 6
+```
+
+```typescript Strict mode — stops on first error
+const strictParse = createOperator<string, number>({
+  name: 'strictParse',
+  errorMode: 'throw',
+  transform(value, controller) {
+    const n = Number(value);
+    if (Number.isNaN(n)) throw new TypeError(`Not a number: "${value}"`);
+    controller.enqueue(n);
+  },
+});
+```
+
+```typescript Filter with flush preamble
+const withHeader = createOperator<string, string>({
+  name: 'withHeader',
+  start(controller) {
+    controller.enqueue('--- START ---');
+  },
+  transform(value, controller) {
+    controller.enqueue(value);
+  },
+  flush(controller) {
+    controller.enqueue('--- END ---');
+  },
+});
+```
+
+```typescript Safe JSON parse (pass-through recoverable errors)
+const parseJson = createOperator<string, unknown>({
+  name: 'parseJson',
+  errorMode: 'pass-through',
+  transform(value, controller) {
+    // If JSON.parse throws, the error becomes an ObservableError downstream
+    controller.enqueue(JSON.parse(value));
+  },
+});
+```
+
+</CodeGroup>
+
+---
+
+## `createStatefulOperator<T, R, S>()`
+
+```typescript
+function createStatefulOperator<T, R, S>(
+  options: StatefulTransformFunctionOptions<T, R, S> & { errorMode?: 'pass-through' }
+): Operator<T, R | ObservableError>
+
+function createStatefulOperator<T, R, S>(
+  options: StatefulTransformFunctionOptions<T, R, S> & { errorMode: 'ignore' }
+): Operator<T, Exclude<R, ObservableError>>
+
+function createStatefulOperator<T, R, S>(
+  options: StatefulTransformFunctionOptions<T, R, S> & { errorMode: 'throw' }
+): Operator<T, Exclude<R, ObservableError>>
+
+function createStatefulOperator<T, R, S>(
+  options: StatefulTransformFunctionOptions<T, R, S> & { errorMode: 'manual' }
+): Operator<T, R>
+```
+
+Like `createOperator`, but adds a per-subscription state object `S`. `createState()` runs once each time the operator is applied to a source, so two subscribers using the same operator instance each get independent state—no accidental sharing.
+
+### Options
+
+All options from `createOperator` apply, with these differences:
+
+<ParamField path="options.createState" type="() => S" required>
+  Called once per operator application to initialise fresh state. Must return a value of type `S`. If this function throws, the error is handled according to `errorMode` before any chunks are processed.
+</ParamField>
+
+<ParamField path="options.transform" type="(chunk: T, state: S, controller: TransformStreamDefaultController<R>) => void | Promise<void>" required>
+  Same as `createOperator`'s `transform`, but receives the current `state` as a second argument. Mutate `state` directly to accumulate values across chunks.
+</ParamField>
+
+<ParamField path="options.flush" type="(state: S, controller: TransformStreamDefaultController<R>) => void | Promise<void>">
+  Called once when the source ends. Receives the final state so you can emit buffered or aggregated output.
+</ParamField>
+
+<ParamField path="options.start" type="(state: S, controller: TransformStreamDefaultController<R>) => void | Promise<void>">
+  Called once before any chunks arrive. Receives the initial state.
+</ParamField>
+
+<ParamField path="options.cancel" type="(state: S, reason?: unknown) => void | Promise<void>">
+  Called when the consumer cancels. Receives state so you can release any held resources stored in it (e.g., timers or inner subscriptions).
+</ParamField>
+
+### Returns
+
+Same return types as `createOperator`, narrowed by `errorMode`.
+
+### Examples
+
+<CodeGroup>
+
+```typescript Running sum
+import { createStatefulOperator } from '@okikio/observables/helpers';
+import { pipe, Observable } from '@okikio/observables';
+
+const runningSum = createStatefulOperator<number, number, { sum: number }>({
+  name: 'runningSum',
+  createState: () => ({ sum: 0 }),
+  transform(value, state, controller) {
+    state.sum += value;
+    controller.enqueue(state.sum);
+  },
+});
+
+pipe(
+  Observable.from([1, 2, 3, 4]),
+  runningSum,
+).subscribe(console.log);
+// 1
+// 3
+// 6
+// 10
+```
+
+```typescript Chunked batching with flush
+const batch = <T>(size: number) =>
+  createStatefulOperator<T, T[], { buffer: T[] }>({
+    name: 'batch',
+    createState: () => ({ buffer: [] }),
+    transform(value, state, controller) {
+      state.buffer.push(value);
+      if (state.buffer.length >= size) {
+        controller.enqueue([...state.buffer]);
+        state.buffer.length = 0;
+      }
+    },
+    flush(state, controller) {
+      if (state.buffer.length > 0) {
+        controller.enqueue([...state.buffer]);
+      }
+    },
+  });
+
+pipe(
+  Observable.from([1, 2, 3, 4, 5]),
+  batch(2),
+).subscribe(console.log);
+// [1, 2]
+// [3, 4]
+// [5]
+```
+
+```typescript Timer-based window with cancel cleanup
+const timeWindow = (ms: number) =>
+  createStatefulOperator<string, string[], { items: string[]; timer: ReturnType<typeof setInterval> | null }>({
+    name: 'timeWindow',
+    createState: () => ({ items: [], timer: null }),
+    start(state, controller) {
+      state.timer = setInterval(() => {
+        if (state.items.length > 0) {
+          controller.enqueue([...state.items]);
+          state.items.length = 0;
+        }
+      }, ms);
+    },
+    transform(value, state) {
+      state.items.push(value);
+    },
+    flush(state, controller) {
+      clearInterval(state.timer!);
+      if (state.items.length > 0) {
+        controller.enqueue([...state.items]);
+      }
+    },
+    cancel(state) {
+      clearInterval(state.timer!);
+    },
+  });
+```
+
+</CodeGroup>
+
+<Tip>
+  State is scoped to one operator application. If you apply `runningSum` in two separate `pipe()` calls or two different subscriptions, each gets its own `{ sum: 0 }` object.
+</Tip>
+
+---
+
+## `fromStreamPair<TIn, TOut>()`
+
+```typescript
+function fromStreamPair<TIn, TOut>(
+  createPair: () => StreamPair<TIn, TOut>
+): Operator<TIn, TOut>
+```
+
+Turns a platform stream pair—anything with a `readable: ReadableStream<TOut>` and a `writable: WritableStream<TIn>`—into an `Operator<TIn, TOut>`. This is the bridge for platform transforms like `CompressionStream`, `DecompressionStream`, and `TextEncoderStream` that are not built with this library's operator API.
+
+A fresh pair is created for each operator application, preserving the cold Observable semantics of the surrounding pipeline.
+
+### Parameters
+
+<ParamField path="createPair" type="() => { readable: ReadableStream<TOut>; writable: WritableStream<TIn> }" required>
+  Factory function called once per operator application. Must return a new, unconsumed readable/writable pair each time. Do not reuse a pair across calls—streams can only be read once.
+</ParamField>
+
+### Returns
+
+`Operator<TIn, TOut>` — passes the source stream through the pair via `pipeThrough`.
+
+### Examples
+
+```typescript
+import { fromStreamPair } from '@okikio/observables/helpers';
+import { pipe, Observable } from '@okikio/observables';
+
+// Wrap the browser's built-in gzip transform
+const gzip = fromStreamPair<Uint8Array, Uint8Array>(
+  () => new CompressionStream('gzip'),
+);
+
+const decompress = fromStreamPair<Uint8Array, Uint8Array>(
+  () => new DecompressionStream('gzip'),
+);
+
+const encodeText = fromStreamPair<string, Uint8Array>(
+  () => new TextEncoderStream(),
+);
+
+// Compose platform transforms in a pipeline
+pipe(
+  Observable.from(['hello', ' ', 'world']),
+  encodeText,
+  gzip,
+).subscribe((chunk) => sendToServer(chunk));
+```
+
+---
+
+## `fromObservableOperator<TIn, TOut>()`
+
+```typescript
+function fromObservableOperator<TIn, TOut, TSource = Observable<TIn>>(
+  operator: (source: TSource) => ObservableInteropInputLike<TOut>,
+  options?: ObservableOperatorInteropOptions<TIn, TSource>
+): Operator<TIn, TOut | ObservableError>
+```
+
+Adapts a foreign Observable-style operator—such as one from RxJS—into this library's `Operator` contract. The adapter:
+
+1. Wraps the input `ReadableStream` as an `Observable`-like source.
+2. Passes the source through the foreign operator.
+3. Converts the output back into a `ReadableStream`, routing errors as `ObservableError` values instead of stream failures.
+
+This keeps the library's buffered-error behavior intact across the interop boundary.
+
+### Parameters
+
+<ParamField path="operator" type="(source: TSource) => ObservableInteropInputLike<TOut>" required>
+  A foreign operator function. It receives the (possibly adapted) source and returns an Observable-like output—anything `Observable.from()` can accept, or a direct subscribable.
+</ParamField>
+
+<ParamField path="options.sourceAdapter" type="(source: Observable<TIn>) => TSource">
+  Converts this library's `Observable<TIn>` into the source type expected by the foreign operator before it is called. Required when the foreign library (e.g., RxJS) checks `source instanceof RxObservable` internally.
+
+  ```typescript
+  import { from as rxFrom } from 'rxjs';
+
+  const rxSource = fromObservableOperator(rxOperator, {
+    sourceAdapter: (obs) => rxFrom(obs),
+  });
+  ```
+</ParamField>
+
+<ParamField path="options.errorContext" type="string">
+  Label used in the `operator` field of any `ObservableError` produced by the foreign output. Defaults to `"operator:fromObservableOperator:output"`.
+</ParamField>
+
+### Returns
+
+`Operator<TIn, TOut | ObservableError>` — compatible with `pipe()`. Errors from the foreign operator appear as `ObservableError` values rather than terminating the stream.
+
+### Examples
+
+<CodeGroup>
+
+```typescript RxJS operator interop
+import { take, debounceTime } from 'rxjs/operators';
+import { from as rxFrom } from 'rxjs';
+import { fromObservableOperator } from '@okikio/observables/helpers';
+import { pipe, Observable } from '@okikio/observables';
+
+const takeOne = fromObservableOperator<number, number>(
+  (source) => take(1)(source),
+  { sourceAdapter: (obs) => rxFrom(obs) },
+);
+
+const debounce = fromObservableOperator<string, string>(
+  (source) => debounceTime(300)(source),
+  { sourceAdapter: (obs) => rxFrom(obs) },
+);
+
+pipe(
+  Observable.from([1, 2, 3, 4, 5]),
+  takeOne,
+).subscribe(console.log);
+// 1
+```
+
+```typescript Without sourceAdapter (generic subscribables)
+// When the foreign operator accepts a plain subscribable,
+// no sourceAdapter is needed
+const foreignTakeOne = fromObservableOperator<number, number>(
+  (source) => ({
+    subscribe(observer) {
+      let done = false;
+      return source.subscribe({
+        next(value) {
+          if (!done) { done = true; observer.next?.(value); observer.complete?.(); }
+        },
+        error: observer.error?.bind(observer),
+        complete: observer.complete?.bind(observer),
+      });
+    },
+  }),
+);
+```
+
+</CodeGroup>
+
+<Warning>
+  Always provide a `sourceAdapter` when using RxJS operators. RxJS operators call internal RxJS methods on their source that a plain `Observable` does not expose. Without the adapter the operator will throw at subscription time.
+</Warning>
+
+---
+
+## Error mode comparison
+
+| Mode | Thrown errors | Incoming `ObservableError` values |
+|---|---|---|
+| `pass-through` (default) | Wrapped as `ObservableError`, enqueued downstream | Forwarded unchanged |
+| `ignore` | Silently dropped | Silently dropped |
+| `throw` | Stream terminated via `controller.error()` | Stream terminated |
+| `manual` | You handle everything inside the callback | You handle everything |
+
+<Note>
+  The `pass-through` default means most operators you write will be transparent to errors flowing in from earlier pipeline stages. You only need `isObservableError` checks in your `transform` callback when you are writing a recovery or filtering operator that explicitly handles errors.
+</Note>

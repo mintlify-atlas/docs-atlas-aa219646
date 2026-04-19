@@ -1,0 +1,233 @@
+---
+title: "Automatic cleanup and resource management"
+description: "Learn how to prevent memory leaks using using blocks, AbortSignal, and Symbol.dispose to guarantee teardown of timers, listeners, and WebSockets."
+---
+
+Infinite Observables—timers, event listeners, WebSocket connections—hold resources for as long as a subscription is open. If you forget to unsubscribe, those resources stay alive forever: the timer keeps firing, the listener keeps receiving events, and the garbage collector cannot reclaim any of it. This guide covers every cleanup mechanism the library provides and explains when each one fits best.
+
+## The problem: leaked subscriptions
+
+Here is the classic mistake. A component subscribes to a long-running stream and never cleans up:
+
+```typescript
+// Bad: the interval keeps running even after this component is gone
+const timer = new Observable<number>((observer) => {
+  let count = 0;
+  const id = setInterval(() => observer.next(count++), 1000);
+  return () => clearInterval(id); // teardown exists, but we never trigger it
+});
+
+timer.subscribe((n) => console.log(n));
+// Nothing stops this
+```
+
+The subscriber function returns a teardown function. The teardown exists and is correct—but it only runs when the subscription is explicitly closed. If you never close it, the interval runs indefinitely.
+
+## Cleanup mechanism 1: using blocks (recommended)
+
+The `using` keyword (TC39 Explicit Resource Management) calls `[Symbol.dispose]()` on the subscription when the block exits, whether normally or via an exception.
+
+```typescript
+{
+  using subscription = timer.subscribe((n) => console.log(n));
+  // work here...
+} // subscription[Symbol.dispose]() → unsubscribe() called automatically
+```
+
+This is the preferred approach for synchronous scopes. The subscription lifetime is tied to the block's lifetime, and cleanup is impossible to forget.
+
+## Cleanup mechanism 2: manual unsubscribe()
+
+For subscriptions that need to live beyond a single block—like subscriptions stored on a class instance—call `unsubscribe()` explicitly when you are done.
+
+```typescript
+class LiveSearch {
+  #subscription: Subscription;
+
+  constructor() {
+    this.#subscription = searchResults.subscribe((results) => this.render(results));
+  }
+
+  destroy() {
+    this.#subscription.unsubscribe();
+  }
+}
+```
+
+`unsubscribe()` is idempotent. Calling it more than once is safe.
+
+## Cleanup mechanism 3: Symbol.dispose and Symbol.asyncDispose
+
+Subscriptions implement both disposal symbols, so they work in any context that supports explicit resource management.
+
+```typescript
+// Synchronous disposal
+const subscription = timer.subscribe(handler);
+subscription[Symbol.dispose](); // identical to unsubscribe()
+
+// Async disposal — resolves after cleanup
+async function run() {
+  await using subscription = timer.subscribe(handler);
+  await doAsyncWork();
+} // cleanup is awaited on block exit
+```
+
+`[Symbol.asyncDispose]()` wraps the synchronous `unsubscribe()` in a resolved Promise. It exists for compatibility with `await using` in contexts where async cleanup might be needed downstream.
+
+## Cleanup mechanism 4: AbortSignal
+
+Pass an `AbortSignal` as the second argument to `subscribe()`. When the signal fires, the subscription is closed automatically—no reference to the subscription object required.
+
+```typescript
+const controller = new AbortController();
+
+observable.subscribe(
+  { next: (value) => console.log(value) },
+  { signal: controller.signal },
+);
+
+// Later, from anywhere that has access to the controller:
+controller.abort(); // subscription closed
+```
+
+This integrates naturally with `fetch`, `addEventListener`, and other Web Platform APIs that already use `AbortController`.
+
+```typescript
+// Coordinate Observable cleanup with an ongoing fetch
+async function fetchWithStream(url: string) {
+  const controller = new AbortController();
+
+  // Both the fetch and the Observable subscription share the same signal
+  const response = await fetch(url, { signal: controller.signal });
+
+  streamObservable.subscribe(
+    { next: processChunk },
+    { signal: controller.signal },
+  );
+
+  // Cancelling the controller closes everything at once
+  return () => controller.abort();
+}
+```
+
+<Note>
+  If the signal is already aborted when `subscribe()` is called,
+  `observer.start()` still runs with an already-closed subscription, and the
+  subscriber body is skipped entirely.
+</Note>
+
+## Teardown return values
+
+The subscriber function can return several shapes of teardown value. All of them mean the same thing: run this cleanup once, when the subscription closes.
+
+```typescript
+// 1. A plain function
+new Observable((observer) => {
+  const id = setInterval(() => observer.next(Date.now()), 1000);
+  return () => clearInterval(id);
+});
+
+// 2. An object with unsubscribe()
+new Observable((observer) => {
+  const inner = innerObservable.subscribe(observer.next.bind(observer));
+  return inner; // { unsubscribe() { ... } }
+});
+
+// 3. A Disposable (Symbol.dispose)
+new Observable((observer) => {
+  using resource = acquireResource();
+  return resource; // cleanup calls resource[Symbol.dispose]()
+});
+
+// 4. An AsyncDisposable (Symbol.asyncDispose)
+new Observable(async (observer) => {
+  await using resource = await acquireAsyncResource();
+  return resource; // cleanup awaits resource[Symbol.asyncDispose]()
+});
+```
+
+## Cleanup timing
+
+Teardown runs exactly once, triggered by whichever of these happens first:
+
+<Steps>
+  <Step title="Source completes">
+    When the subscriber calls `observer.complete()`, the subscription is marked closed and the teardown runs immediately.
+  </Step>
+  <Step title="Source errors">
+    When the subscriber calls `observer.error(err)`, the subscription is marked closed and teardown runs before the error is delivered to the observer's error handler.
+  </Step>
+  <Step title="Consumer unsubscribes">
+    When `subscription.unsubscribe()`, `subscription[Symbol.dispose]()`, or `AbortSignal` triggers cancellation, teardown runs regardless of what the source is doing.
+  </Step>
+</Steps>
+
+<Warning>
+  If `observer.error()` or `observer.complete()` is called synchronously
+  inside the subscriber function—before it returns—the teardown function has not
+  been captured yet. The library handles this edge case correctly: it stores the
+  teardown once the subscriber function returns and runs it in a microtask if the
+  subscription is already closed.
+</Warning>
+
+## Real-world teardown examples
+
+<CodeGroup>
+
+```typescript Timer cleanup
+const timer = new Observable<number>((observer) => {
+  let count = 0;
+  const id = setInterval(() => observer.next(count++), 1000);
+
+  // Returned function clears the interval on any close path
+  return () => clearInterval(id);
+});
+
+{
+  using sub = timer.subscribe(console.log);
+  await sleep(3000);
+} // clearInterval called here
+```
+
+```typescript DOM event listener
+const clicks = new Observable<MouseEvent>((observer) => {
+  const handler = (e: MouseEvent) => observer.next(e);
+  document.addEventListener("click", handler);
+
+  return () => document.removeEventListener("click", handler);
+});
+
+// AbortSignal approach — no subscription reference needed
+const controller = new AbortController();
+clicks.subscribe(
+  { next: (e) => console.log(e.clientX, e.clientY) },
+  { signal: controller.signal },
+);
+
+// Cleanup from a React useEffect or similar lifecycle
+return () => controller.abort();
+```
+
+```typescript WebSocket stream
+const live = new Observable<string>((observer) => {
+  const ws = new WebSocket("wss://example.com/stream");
+
+  ws.onmessage = (e) => observer.next(e.data);
+  ws.onerror = (e) => observer.error(e);
+  ws.onclose = () => observer.complete();
+
+  // ws.close() is called on unsubscribe, error, or complete
+  return () => ws.close();
+});
+
+{
+  using sub = live.subscribe({
+    next: (msg) => processMessage(msg),
+    error: (err) => console.error("WS error:", err),
+    complete: () => console.log("Connection closed"),
+  });
+  // Connection stays open while block runs
+} // ws.close() called here
+```
+
+</CodeGroup>

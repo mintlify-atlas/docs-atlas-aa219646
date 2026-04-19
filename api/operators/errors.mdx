@@ -1,0 +1,379 @@
+---
+title: "Error operators: catchErrors, mapErrors, ignoreErrors"
+description: "Reference for error recovery operators including catchErrors, ignoreErrors, mapErrors, tapError, throwErrors, onlyErrors, and summarizeErrors."
+---
+
+In `@okikio/observables`, errors do not automatically terminate a pipeline. When a stage throws — during a `map`, a `filter`, a network call — the exception is wrapped in an `ObservableError` value and forwarded downstream like any other value. Your data callbacks keep seeing clean data; `ObservableError` instances travel a parallel path until an error-focused operator decides what to do with them. This model is called pass-through mode, and it lets one stream carry both successful results and failures together without short-circuiting on the first problem.
+
+```
+source:  [value, throws, value, throws, value]
+         ↓         ↓       ↓       ↓      ↓
+after map:  [R,  ObservableError, R, ObservableError, R]
+            ↓                            ↓
+after catchErrors("fallback"):
+         [R, "fallback", R, "fallback", R]
+```
+
+The operators on this page are the recovery layer. Choose among them based on how much you want to know about the failures: drop them silently with `ignoreErrors`, replace them with `catchErrors`, inspect them non-destructively with `tapError`, transform them into regular values with `mapErrors`, or escalate them back into thrown errors with `throwErrors`.
+
+---
+
+## ignoreErrors
+
+Removes all `ObservableError` values from the stream and keeps only successful data values.
+
+```typescript
+function ignoreErrors<T>(): Operator<
+  T | ObservableError,
+  ExcludeError<T>
+>
+```
+
+The simplest recovery strategy: failures are silently discarded. The output type loses the `ObservableError` union because by the time values leave this operator, all errors have been removed.
+
+```typescript
+import { pipe, map, ignoreErrors, from } from "@okikio/observables";
+
+// Parse JSON lines — skip any that fail to parse
+pipe(
+  from(jsonLines),
+  map((line) => JSON.parse(line)),
+  ignoreErrors(),
+).subscribe((parsed) => console.log(parsed));
+// Only valid parsed objects reach the subscriber
+```
+
+<Warning>
+  `ignoreErrors` offers no visibility into what failed or why. Add a `tapError`
+  before it if you need to log or count failures while still dropping them.
+</Warning>
+
+```typescript
+// Log failures, then drop them
+pipe(
+  results,
+  tapError((err) => logger.warn("Skipped failure:", err.message)),
+  ignoreErrors(),
+).subscribe(processResult);
+```
+
+---
+
+## catchErrors
+
+Replaces each `ObservableError` with a fixed fallback value, converting it into an ordinary data value.
+
+```typescript
+function catchErrors<T, R>(
+  fallback: R,
+): Operator<T | ObservableError, ExcludeError<T> | R>
+```
+
+Every error in the stream is replaced with the same `fallback` value. The output stream contains no `ObservableError` values; the type reflects this by unioning the data type with `R`.
+
+<ParamField path="fallback" type="R" required>
+  Value to substitute for each `ObservableError`. The same fallback is used for
+  every error regardless of its content.
+</ParamField>
+
+```typescript
+import { pipe, map, catchErrors, from } from "@okikio/observables";
+
+// Replace failed user lookups with a guest placeholder
+pipe(
+  userIds,
+  map((id) => fetchUser(id)),
+  catchErrors({ id: null, name: "Guest", role: "none" }),
+).subscribe(renderUser);
+```
+
+```typescript
+// Default to zero when a price lookup fails
+pipe(
+  productIds,
+  map((id) => fetchPrice(id)),
+  catchErrors(0),
+  scan((total, price) => total + price, 0),
+).subscribe(updateCartTotal);
+```
+
+<Tip>
+  When different errors need different fallbacks, use `mapErrors` instead, which
+  gives you access to the `ObservableError` to make the decision.
+</Tip>
+
+---
+
+## mapErrors
+
+Transforms each `ObservableError` into a new value using a function. The function receives the full `ObservableError` and returns any value, which replaces the error in the stream.
+
+```typescript
+function mapErrors<T, E>(
+  errorMapper: (error: ObservableError) => E,
+): Operator<T | ObservableError, ExcludeError<T> | E>
+```
+
+<ParamField path="errorMapper" type="(error: ObservableError) => E" required>
+  Function called for each `ObservableError`. Its return value replaces the error
+  in the stream. If `errorMapper` itself throws, the stream errors immediately
+  with a new `ObservableError` wrapping both the mapper error and the original.
+</ParamField>
+
+```typescript
+import { pipe, mapErrors, from, ObservableError } from "@okikio/observables";
+
+// Map errors to HTTP-style status objects
+pipe(
+  apiRequests,
+  mapErrors((err) => {
+    if (err.message.includes("Not Found")) return { status: 404, data: null };
+    if (err.message.includes("Unauthorized")) return { status: 401, data: null };
+    return { status: 500, data: null };
+  }),
+).subscribe((result) => render(result.status, result.data));
+```
+
+```typescript
+// Convert errors to structured log entries for a monitoring stream
+pipe(
+  dataSource,
+  mapErrors((err) => ({
+    type: "error",
+    message: err.message,
+    operator: err.operator,
+    timestamp: Date.now(),
+  })),
+).subscribe(sendToMonitoring);
+```
+
+---
+
+## tapError
+
+Runs a side-effect function for each `ObservableError` without modifying the stream. Both data values and errors continue downstream unchanged.
+
+```typescript
+function tapError<T>(
+  sideEffect: (error: ObservableError) => void,
+): Operator<T | ObservableError, T | ObservableError>
+```
+
+`tapError` is the error counterpart of `tap`. It is the right tool when you need to observe or log failures without consuming or replacing them, leaving later operators free to handle the errors in their own way.
+
+<ParamField path="sideEffect" type="(error: ObservableError) => void" required>
+  Function called for each `ObservableError`. Its return value is ignored. If it
+  throws, the error is silently swallowed and the original error continues
+  downstream unchanged.
+</ParamField>
+
+```typescript
+import { pipe, tapError, catchErrors, from } from "@okikio/observables";
+
+// Log each failure to your error tracking service, then provide a fallback
+pipe(
+  dataStream,
+  tapError((err) => Sentry.captureException(err, { extra: { operator: err.operator } })),
+  catchErrors(defaultValue),
+).subscribe(render);
+```
+
+```typescript
+// Audit trail: record every error before ignoring it
+pipe(
+  results,
+  tapError((err) => auditLog.record({ type: "pipeline_error", error: err.message })),
+  ignoreErrors(),
+).subscribe(processResult);
+```
+
+<Tip>
+  Compose `tapError` before other error operators to get visibility without
+  affecting recovery behavior. The pattern `tapError → catchErrors` is common for
+  observability + graceful degradation.
+</Tip>
+
+---
+
+## throwErrors
+
+Converts the first `ObservableError` encountered into a thrown error, terminating the stream immediately.
+
+```typescript
+function throwErrors<T>(): Operator<T | ObservableError, T>
+```
+
+`throwErrors` is the escape hatch from pass-through mode. Place it at the end of a pipeline when you want traditional throw-on-first-error semantics after the earlier operators have had a chance to recover from expected failures.
+
+```typescript
+import { pipe, map, catchErrors, throwErrors, from } from "@okikio/observables";
+
+// Recover from 404s, but throw on any other error
+pipe(
+  requests,
+  map((req) => fetchData(req)),
+  mapErrors((err) => {
+    if (err.message.includes("Not Found")) return null;
+    return err; // Re-wrap unhandled errors as ObservableError to re-throw
+  }),
+  throwErrors(),
+).subscribe(render);
+```
+
+```typescript
+// Use throwErrors in tests to surface pipeline errors as test failures
+for await (const item of pipe(source, map(transform), throwErrors())) {
+  expect(item).toBeDefined();
+}
+```
+
+<Warning>
+  `throwErrors` terminates the stream at the first error. If you want to keep
+  processing values after some errors, use `catchErrors` or `ignoreErrors`
+  instead.
+</Warning>
+
+---
+
+## onlyErrors
+
+Keeps only `ObservableError` values and drops all successful data. Useful for routing failures into a separate logging or monitoring stream.
+
+```typescript
+function onlyErrors<T>(): Operator<
+  T | ObservableError,
+  ObservableError
+>
+```
+
+```typescript
+import { pipe, onlyErrors, from } from "@okikio/observables";
+
+// Collect all failures for a batch error report
+const errors: ObservableError[] = [];
+
+pipe(
+  dataSource,
+  onlyErrors(),
+).subscribe((err) => errors.push(err));
+```
+
+```typescript
+// Fork a stream: process successes on one path, log errors on another
+const results$ = pipe(source, map(transform));
+
+pipe(results$, ignoreErrors()).subscribe(processSuccess);
+pipe(results$, onlyErrors()).subscribe((err) => errorLogger.log(err));
+```
+
+---
+
+## summarizeErrors
+
+Consumes the entire stream and emits a single summary object when the source completes, counting how many values succeeded and how many failed.
+
+```typescript
+function summarizeErrors<T>(): Operator<T | ObservableError, {
+  successCount: number;
+  errorCount: number;
+  totalProcessed: number;
+  successRate: number;
+}>
+```
+
+`summarizeErrors` is useful for batch jobs, data imports, and report pipelines where you want a final health summary rather than per-item error handling.
+
+```typescript
+import { pipe, map, summarizeErrors, from } from "@okikio/observables";
+
+let summary: { successCount: number; errorCount: number; totalProcessed: number; successRate: number } | undefined;
+await pipe(
+  from(recordIds),
+  map((id) => importRecord(id)),
+  summarizeErrors(),
+).forEach((s) => { summary = s; });
+
+console.log(`Imported ${summary!.successCount} of ${summary!.totalProcessed}`);
+console.log(`Success rate: ${(summary!.successRate * 100).toFixed(1)}%`);
+```
+
+<Note>
+  `summarizeErrors` emits exactly one value: the summary object. It does not
+  emit individual successes or errors. Use it as a final stage when you only
+  care about the aggregate result.
+</Note>
+
+---
+
+## Recovery patterns
+
+<AccordionGroup>
+  <Accordion title="Fallback value with logging">
+    The most common pattern: log the failure for visibility, then substitute a
+    safe default so the pipeline continues.
+
+    ```typescript
+    pipe(
+      dataSource,
+      tapError((err) => console.error("Pipeline error:", err.message, err.operator)),
+      catchErrors(defaultValue),
+    ).subscribe(render);
+    ```
+  </Accordion>
+
+  <Accordion title="Error-to-status-object conversion">
+    Transform errors into structured data that your downstream can handle
+    uniformly alongside successful values.
+
+    ```typescript
+    type Result<T> =
+      | { ok: true; data: T }
+      | { ok: false; error: string };
+
+    pipe(
+      requests,
+      map((req) => ({ ok: true as const, data: fetchData(req) })),
+      mapErrors((err) => ({ ok: false as const, error: err.message })),
+    ).subscribe((result) => {
+      if (result.ok) render(result.data);
+      else showError(result.error);
+    });
+    ```
+  </Accordion>
+
+  <Accordion title="Strict mode after partial recovery">
+    Use error-specific operators to handle known failures, then `throwErrors`
+    to ensure any remaining unexpected errors surface immediately.
+
+    ```typescript
+    pipe(
+      source,
+      mapErrors((err) => {
+        // Handle only expected errors
+        if (isRetryableError(err)) return retryValue;
+        // Unknown errors remain as ObservableError
+        return err;
+      }),
+      throwErrors(), // Any unhandled ObservableError becomes a thrown error
+    );
+    ```
+  </Accordion>
+
+  <Accordion title="Batch summary after best-effort processing">
+    Process all items regardless of failures, then inspect the final summary.
+
+    ```typescript
+    let report: { successCount: number; errorCount: number; totalProcessed: number; successRate: number } | undefined;
+    await pipe(
+      from(importBatch),
+      map((row) => processRow(row)),
+      tapError((err) => errorLog.push({ row: err.value, reason: err.message })),
+      summarizeErrors(),
+    ).forEach((r) => { report = r; });
+
+    if (report!.successRate < 0.9) {
+      alertOpsTeam(report!, errorLog);
+    }
+    ```
+  </Accordion>
+</AccordionGroup>

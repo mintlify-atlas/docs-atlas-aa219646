@@ -1,0 +1,255 @@
+---
+title: "Building custom operators with createOperator"
+description: "Create reusable pipeline stages using createOperator and createStatefulOperator, with full control over error handling modes and per-subscription state."
+---
+
+Built-in operators cover the most common transformations, but your application domain will have patterns that do not map to any single built-in. When you find yourself writing the same `map` + `filter` combination in multiple places, or when you need a transformation that accumulates state across values, it is time to build a custom operator. The `createOperator` and `createStatefulOperator` functions give you the same infrastructure the built-ins use—`TransformStream` integration, error mode selection, per-subscription state, and cancellation propagation—without any boilerplate.
+
+## When to build a custom operator
+
+<CardGroup cols={2}>
+  <Card title="Compose existing operators instead when" icon="puzzle">
+    - The behavior is a simple combination of two or three built-ins
+    - You only need it in one place
+    - No state accumulation is required
+  </Card>
+  <Card title="Build a custom operator when" icon="wrench">
+    - The transformation recurs in several pipelines
+    - You need state that persists across values in a single subscription
+    - You need a specific error handling mode (ignore, throw, or manual)
+    - You are adapting a domain-specific algorithm into the pipeline model
+  </Card>
+</CardGroup>
+
+## createOperator(): stateless transformations
+
+`createOperator()` wraps a `transform` callback in a full `TransformStream` with error handling. The `controller.enqueue()` call inside `transform` decides what value—if any—flows downstream for each input value.
+
+```typescript
+import { createOperator, pipe, Observable } from "@okikio/observables";
+
+function double<T extends number>() {
+  return createOperator<T, T>({
+    name: "double",
+    transform(value, controller) {
+      controller.enqueue(value * 2);
+    },
+  });
+}
+
+pipe(
+  Observable.from([1, 2, 3]),
+  double(),
+).subscribe(console.log);
+// 2
+// 4
+// 6
+```
+
+The `name` field is used in error messages and stack traces. Always provide a meaningful name—it makes debugging significantly easier when an `ObservableError` surfaces from an unnamed operator.
+
+### Enqueuing zero or multiple values
+
+`controller.enqueue()` can be called any number of times in a single `transform` call. Call it zero times to drop a value, or multiple times to expand one value into many.
+
+```typescript
+// Drop values that fail validation (without using filter)
+function validated<T>(check: (v: T) => boolean) {
+  return createOperator<T, T>({
+    name: "validated",
+    errorMode: "ignore", // silently skip errors in the check
+    transform(value, controller) {
+      if (check(value)) {
+        controller.enqueue(value);
+      }
+      // no enqueue = value dropped
+    },
+  });
+}
+
+// Expand a CSV line into individual field values
+function csvFields() {
+  return createOperator<string, string>({
+    name: "csvFields",
+    transform(line, controller) {
+      for (const field of line.split(",")) {
+        controller.enqueue(field.trim()); // one input → many outputs
+      }
+    },
+  });
+}
+```
+
+## Error modes
+
+Every custom operator declares its error-handling policy via `errorMode`. The choice is compiled once at operator construction time, with no runtime conditional checks on the hot path.
+
+| Mode | Behavior | Best for |
+|---|---|---|
+| `"pass-through"` | Thrown errors become `ObservableError` values that flow downstream (default) | Partial recovery, pipelines with `catchErrors()` |
+| `"ignore"` | Thrown errors are silently discarded; the value is dropped | Filtering noisy or untrusted data |
+| `"throw"` | Thrown errors terminate the stream immediately | Validation that should fail fast |
+| `"manual"` | No wrapping; you handle everything in `try/catch` | Maximum performance on hot paths |
+
+### pass-through: partial recovery
+
+The default mode. Errors become `ObservableError` values that keep moving downstream until a recovery operator handles them. Use this when some values might fail but the pipeline should continue.
+
+```typescript
+import { catchErrors, createOperator, Observable, pipe } from "@okikio/observables";
+
+function parseJson() {
+  return createOperator<string, unknown>({
+    name: "parseJson",
+    errorMode: "pass-through", // bad JSON becomes an ObservableError value
+    transform(value, controller) {
+      controller.enqueue(JSON.parse(value)); // throws on bad JSON
+    },
+  });
+}
+
+pipe(
+  Observable.from(['{"ok":true}', "bad json", '{"ok":false}']),
+  parseJson(),
+  catchErrors({ ok: null }), // substitute fallback for each error
+).subscribe(console.log);
+// { ok: true }
+// { ok: null }   ← error replaced by fallback
+// { ok: false }
+```
+
+### ignore: silent filtering
+
+Errors are swallowed and the value is dropped. The pipeline continues with the next value as if the error never happened.
+
+```typescript
+function safeParseNumber() {
+  return createOperator<string, number>({
+    name: "safeParseNumber",
+    errorMode: "ignore",
+    transform(value, controller) {
+      const n = Number(value);
+      if (isNaN(n)) throw new Error("Not a number");
+      controller.enqueue(n);
+    },
+  });
+}
+
+pipe(
+  Observable.from(["1", "two", "3", "four", "5"]),
+  safeParseNumber(),
+).subscribe(console.log);
+// 1, 3, 5  (non-numeric strings silently dropped)
+```
+
+### throw: fail-fast validation
+
+Any error terminates the stream immediately. Use this when an invalid value means the pipeline cannot continue meaningfully.
+
+```typescript
+function requirePositive() {
+  return createOperator<number, number>({
+    name: "requirePositive",
+    errorMode: "throw",
+    transform(value, controller) {
+      if (value <= 0) throw new RangeError(`Expected positive, got ${value}`);
+      controller.enqueue(value);
+    },
+  });
+}
+```
+
+## createStatefulOperator(): per-subscription state
+
+When the transformation depends on values seen previously in the same subscription—a running total, a sliding window, a moving average—use `createStatefulOperator`. The `createState` factory runs once per subscription, so state is never accidentally shared between subscribers.
+
+```typescript
+import { createStatefulOperator, Observable, pipe } from "@okikio/observables";
+
+function movingAverage(windowSize: number) {
+  return createStatefulOperator<number, number, number[]>({
+    name: "movingAverage",
+    createState: () => [], // fresh array per subscription
+
+    transform(value, window, controller) {
+      window.push(value);
+      if (window.length > windowSize) window.shift(); // maintain window size
+
+      const avg = window.reduce((sum, n) => sum + n, 0) / window.length;
+      controller.enqueue(avg);
+    },
+  });
+}
+
+pipe(
+  Observable.from([1, 2, 3, 4, 5, 6]),
+  movingAverage(3),
+).subscribe((avg) => console.log(avg.toFixed(2)));
+// 1.00
+// 1.50
+// 2.00
+// 3.00
+// 4.00
+// 5.00
+```
+
+### Running sum with start and flush
+
+Stateful operators also support `start` (called once when the stream initializes) and `flush` (called once when the source completes, before the downstream closes). Use `flush` to emit any buffered final values.
+
+```typescript
+function runningSum() {
+  return createStatefulOperator<number, number, { sum: number }>({
+    name: "runningSum",
+    createState: () => ({ sum: 0 }),
+
+    start(state, controller) {
+      // Called once before the first value arrives
+      controller.enqueue(0); // emit an initial zero
+    },
+
+    transform(value, state, controller) {
+      state.sum += value;
+      controller.enqueue(state.sum);
+    },
+
+    flush(state, controller) {
+      // Called after the last value; last chance to emit
+      console.log("Final sum:", state.sum);
+    },
+  });
+}
+
+pipe(
+  Observable.from([1, 2, 3]),
+  runningSum(),
+).subscribe(console.log);
+// 0   ← emitted by start()
+// 1
+// 3
+// 6
+// Final sum: 6  ← logged by flush()
+```
+
+## Composing custom operators with pipe()
+
+Custom operators are plain functions that return an `Operator`, so they slot into `pipe()` the same way built-in operators do.
+
+```typescript
+import { catchErrors, filter, map, pipe, Observable } from "@okikio/observables";
+
+pipe(
+  Observable.from(rawStrings),
+  parseJson(),         // custom: string → unknown
+  filter(isRecord),   // built-in: keep only plain objects
+  map(normalize),     // built-in: reshape each record
+  movingAverage(5),   // custom: smooth numeric values
+  catchErrors(null),  // built-in: replace errors with null
+).subscribe(renderItem);
+```
+
+<Tip>
+  Name your custom operators after what they do to the data, not how they do it.
+  `parseJson`, `movingAverage`, and `validateSchema` are clear. `customTransform1`
+  is not.
+</Tip>

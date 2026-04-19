@@ -1,0 +1,207 @@
+---
+title: "Building Observable pipelines with pipe()"
+description: "Step-by-step guide to composing operators into readable, type-safe data pipelines using pipe() to chain transforms on async data streams."
+---
+
+Observable pipelines let you describe complex async workflows as a linear chain of named transformations—each stage receives a stream, reshapes it, and hands the result to the next. Where `Array.map().filter()` operates on values already in memory, `pipe()` operates on values that arrive over time, with the same readable left-to-right structure and the same strong type inference at every step.
+
+## How pipe() works
+
+`pipe()` takes a source Observable and up to 19 operator functions, threads the output of each operator into the input of the next, and returns a new Observable. Nothing runs until you subscribe—the pipeline is a description of work, not the work itself.
+
+```typescript
+import { filter, map, Observable, pipe } from "@okikio/observables";
+
+const evenTens = pipe(
+  Observable.of(1, 2, 3, 4), // source
+  filter((value) => value % 2 === 0), // op1: keep evens
+  map((value) => value * 10), // op2: multiply
+);
+
+evenTens.subscribe((value) => console.log(value));
+// 20
+// 40
+```
+
+Each operator is a pure function from `ReadableStream` to `ReadableStream`. `pipe()` wires them together using the Web Streams `pipeThrough` API, which means backpressure, cancellation, and error propagation are handled by the platform rather than by library code.
+
+## A real-world pipeline: smart search
+
+The most common motivating example is a search input: you want to debounce keystrokes, skip short queries, cancel stale in-flight requests, and recover gracefully from network errors.
+
+<Steps>
+  <Step title="Start with the input source">
+    Your source is an Observable of query strings—one value per keystroke event.
+
+    ```typescript
+    import { Observable } from "@okikio/observables";
+
+    const searchInput = new Observable<string>((observer) => {
+      const handler = (e: Event) =>
+        observer.next((e.target as HTMLInputElement).value);
+      inputEl.addEventListener("input", handler);
+      return () => inputEl.removeEventListener("input", handler);
+    });
+    ```
+  </Step>
+
+  <Step title="Add debounce to wait for a typing pause">
+    `debounce(300)` drops intermediate values and only forwards the last one after 300 ms of silence.
+
+    ```typescript
+    import { debounce, pipe } from "@okikio/observables";
+
+    const debouncedInput = pipe(
+      searchInput,
+      debounce(300),
+    );
+    ```
+  </Step>
+
+  <Step title="Filter short queries">
+    `filter` skips any query shorter than three characters before a network request is made.
+
+    ```typescript
+    import { debounce, filter, pipe } from "@okikio/observables";
+
+    const meaningfulInput = pipe(
+      searchInput,
+      debounce(300),
+      filter((query) => query.length > 2),
+    );
+    ```
+  </Step>
+
+  <Step title="Fetch and cancel stale requests with switchMap">
+    `switchMap` starts a new inner Observable for each value and cancels the previous one, preventing race conditions automatically.
+
+    ```typescript
+    import {
+      catchErrors,
+      debounce,
+      filter,
+      map,
+      Observable,
+      pipe,
+      switchMap,
+    } from "@okikio/observables";
+
+    const searchResults = pipe(
+      searchInput,
+      debounce(300),
+      filter((query) => query.length > 2),
+      switchMap((query) =>
+        pipe(
+          Observable.from(fetch(`/search?q=${query}`)),
+          map((res) => res.json()),
+          catchErrors([]), // return empty array on network error
+        )
+      ),
+    );
+
+    searchResults.subscribe((results) => updateUI(results));
+    ```
+
+    Each new query cancels the previous fetch automatically. No manual `AbortController` management needed.
+  </Step>
+</Steps>
+
+## A real-world pipeline: real-time dashboard
+
+Dashboards receive a continuous stream of WebSocket events but only need to update the UI at a human-readable rate. `scan` builds a running aggregate while `throttle` gates how often that aggregate reaches the DOM.
+
+```typescript
+import { filter, pipe, scan, throttle } from "@okikio/observables";
+
+const dashboardData = pipe(
+  webSocketEvents,
+  filter((event) => event.type === "metric"),
+  scan(
+    (acc, event) => ({
+      total: acc.total + event.value,
+      count: acc.count + 1,
+      average: (acc.total + event.value) / (acc.count + 1),
+    }),
+    { total: 0, count: 0, average: 0 },
+  ),
+  throttle(1000), // update UI at most once per second
+);
+
+dashboardData.subscribe((stats) => updateDashboard(stats));
+```
+
+`filter` drops non-metric events early so later stages never see them. `scan` maintains a running total without external mutable state. `throttle` ensures the UI update callback is never called faster than once per second regardless of how frequently the WebSocket fires.
+
+## Type inference through the pipeline
+
+TypeScript infers the output type of each operator and propagates it to the next. You do not need type annotations inside the pipeline—the compiler tracks the transformation at each stage.
+
+```typescript
+import { filter, map, Observable, pipe, scan } from "@okikio/observables";
+
+const pipeline = pipe(
+  Observable.of(1, 2, 3, 4, 5), // Observable<number>
+  filter((n) => n % 2 === 0),    // Observable<number>
+  map((n) => n.toString()),       // Observable<string>
+  scan((acc, s) => acc + s, ""), // Observable<string>
+);
+// TypeScript knows pipeline is Observable<string>
+```
+
+<Note>
+  Built-in operators use pass-through error handling by default. A thrown error
+  in a `map` or `filter` callback becomes an `ObservableError` value that
+  continues flowing downstream until a dedicated error operator such as
+  `catchErrors()` or `ignoreErrors()` handles it. This keeps the type signature
+  consistent: the output type of most operators is `T | ObservableError`.
+</Note>
+
+## The 19-operator limit
+
+`pipe()` is backed by TypeScript overloads. The type system supports up to 19 operator arguments in a single `pipe()` call. If your pipeline is longer, split it into named intermediate variables.
+
+```typescript
+import {
+  changed,
+  catchErrors,
+  debounce,
+  filter,
+  map,
+  pipe,
+  scan,
+  switchMap,
+  throttle,
+} from "@okikio/observables";
+
+// Name intermediate stages for readability and to stay under the 19-op limit
+const normalized = pipe(
+  rawInput,
+  debounce(300),
+  filter((s) => s.length > 2),
+  map((s) => s.trim().toLowerCase()),
+  changed(), // drop consecutive duplicates
+);
+
+const enriched = pipe(
+  normalized,
+  switchMap((query) => fetchResults(query)),
+  catchErrors([]),
+);
+
+const throttled = pipe(
+  enriched,
+  scan((acc, results) => [...acc, ...results], [] as Result[]),
+  throttle(500),
+);
+
+throttled.subscribe(render);
+```
+
+Named intermediate pipelines serve double duty: they keep each segment under the overload limit, and they give the stages meaningful names that make the data flow obvious to the next reader.
+
+<Tip>
+  If you find yourself splitting pipelines purely because of the operator count,
+  treat it as a signal that the pipeline is doing too many distinct things. Named
+  helpers at natural seams (input normalization, data fetching, UI rendering)
+  usually produce cleaner code than splitting arbitrarily at operator 19.
+</Tip>

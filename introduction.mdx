@@ -1,0 +1,106 @@
+---
+title: "@okikio/observables: Ergonomic TC39 Observables"
+description: "A spec-faithful Observable library that unifies async data into composable pipelines with automatic cleanup and four error handling modes."
+---
+
+Every JavaScript app eventually drowns in async coordination. You have click handlers that spawn fetch requests, WebSocket messages that update shared state, timers that race against user input — each source using its own lifecycle rules, its own cleanup contract, and its own approach to errors. `@okikio/observables` solves this by giving you one mental model for all of them: an Observable is a push-based stream that you compose with operators, consume with `subscribe`, and clean up automatically.
+
+## The problem Observables solve
+
+Consider a search box. Without Observables, you end up managing timers, cancellation, and race conditions by hand:
+
+```typescript
+// Manual coordination: timers, cancellation, race conditions — all your problem
+let searchTimeout: number;
+let lastRequest: Promise<Response> | null = null;
+
+searchInput.addEventListener("input", async (event) => {
+  const query = (event.target as HTMLInputElement).value;
+
+  clearTimeout(searchTimeout);
+  searchTimeout = setTimeout(async () => {
+    // How do you cancel the previous fetch?
+    if (lastRequest) { /* ??? */ }
+
+    if (query.length < 3) return;
+
+    try {
+      lastRequest = fetch(`/search?q=${query}`);
+      const response = await lastRequest;
+      const results = await response.json();
+      // What if the user typed something new while this was running?
+      updateSearchResults(results);
+    } catch (error) {
+      handleSearchError(error);
+    }
+  }, 300);
+});
+
+// You'll probably forget this and create a memory leak:
+// searchInput.removeEventListener(...)
+```
+
+This works, but it's fragile. Forgot to remove the event listener? Memory leak. User types fast? Race condition. Network error mid-pipeline? Back to the `try/catch` maze.
+
+With Observables:
+
+```typescript
+import { debounce, filter, map, pipe, switchMap } from "@okikio/observables";
+
+const searchResults = pipe(
+  inputEvents,               // Stream of input events
+  debounce(300),             // Wait for the user to pause typing
+  filter((query) => query.length >= 3), // Skip short queries
+  switchMap((query) =>       // Cancel previous request automatically
+    Observable.from(fetch(`/search?q=${query}`))
+  ),
+  map((response) => response.json()),
+);
+
+// Automatic cleanup when the subscription leaves scope
+using subscription = searchResults.subscribe({
+  next: (results) => updateSearchResults(results),
+  error: (error) => handleSearchError(error),
+});
+```
+
+No manual timers. No cancellation logic. No memory leaks. The operators handle the async coordination, and `using` ensures cleanup runs when the subscription goes out of scope.
+
+## What this library provides
+
+`@okikio/observables` stays close to the TC39 Observable proposal while adding the parts that make real app code easier:
+
+- **Spec-faithful** — follows the TC39 Observable proposal, so your code is compatible with the future native implementation
+- **Web Streams backpressure** — fast producers can't silently bloat memory; the buffer pauses the source when it fills
+- **Four error modes** — choose `pass-through`, `ignore`, `throw`, or `manual` per operator so you never over-catch or under-catch
+- **Built-in EventBus** — pub/sub and type-safe event dispatch in the same package, no extra library needed
+- **Under 4KB** — tree-shakeable exports; most apps ship less than 4KB of Observable code
+- **TypeScript native** — full type inference across operator pipelines, zero runtime overhead for types
+
+## Comparison
+
+| Feature | @okikio/observables | RxJS | zen-observable |
+|---|---|---|---|
+| Bundle size | &lt;4KB | ~35KB | ~2KB |
+| Operators | 19+ | 100+ | 5 |
+| Error modes | 4 | 1 | 1 |
+| Built-in EventBus | Yes | No | No |
+| TC39 compliance | Yes | Partial | Yes |
+| TypeScript | Native | Yes | Basic |
+| Tree shaking | Full | Partial | Yes |
+
+RxJS is the established choice when you need 100+ operators and have a team that knows it well. `zen-observable` is minimal but gives you almost no operators. `@okikio/observables` sits between them: enough operators for real apps, a gentle learning curve if you know `Array.map`, and a bundle size that won't dominate your budget.
+
+## Where to go next
+
+<CardGroup cols={3}>
+  <Card title="Installation" icon="download" href="/installation">
+    Install via npm, JSR, Deno, Bun, or CDN with a single command.
+  </Card>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Build your first Observable pipeline, step by step.
+  </Card>
+  <Card title="Core concepts" icon="book" href="/concepts/observables">
+    Understand Observables, subscriptions, operators, and error handling.
+  </Card>
+</CardGroup>

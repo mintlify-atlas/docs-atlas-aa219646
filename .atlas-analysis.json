@@ -1,0 +1,140 @@
+{
+  "projectType": "sdk-library",
+  "projectName": "@okikio/observables",
+  "projectDescription": "A spec-faithful, ergonomic TC39-inspired Observable library with Web Streams-powered backpressure, built-in event primitives, and four error handling modes.",
+  "theme": "luma",
+  "primaryColor": "#ebdb51",
+  "lightColor": "#133440",
+  "darkColor": "#849c54",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "installation",
+              "quickstart"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/observables",
+              "concepts/subscriptions",
+              "concepts/operators",
+              "concepts/error-handling"
+            ]
+          },
+          {
+            "group": "Guides",
+            "pages": [
+              "guides/pipelines",
+              "guides/event-bus",
+              "guides/resource-management",
+              "guides/async-iteration",
+              "guides/custom-operators",
+              "guides/interop"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Core",
+            "pages": [
+              "api/observable",
+              "api/pipe",
+              "api/subscription"
+            ]
+          },
+          {
+            "group": "Operators",
+            "pages": [
+              "api/operators/core",
+              "api/operators/timing",
+              "api/operators/combination",
+              "api/operators/errors"
+            ]
+          },
+          {
+            "group": "Event Primitives",
+            "pages": [
+              "api/event-bus",
+              "api/event-dispatcher"
+            ]
+          },
+          {
+            "group": "Utilities",
+            "pages": [
+              "api/observable-error",
+              "api/custom-operators"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "TC39 Observable proposal-faithful implementation",
+    "Web Streams-powered backpressure to prevent memory bloat",
+    "Deterministic cleanup via unsubscribe(), using, and Symbol.dispose",
+    "Built-in EventBus and createEventDispatcher for pub/sub and type-safe events",
+    "Four error modes: pass-through, ignore, throw, and manual",
+    "Tree-shakeable operators with <4KB footprint",
+    "Full TypeScript support with detailed types and TSDocs",
+    "RxJS and Web Streams interop via fromObservableOperator and fromStreamPair",
+    "for await...of and pull() API for async iteration with backpressure",
+    "Works across Deno, Node.js, Bun, and modern browsers"
+  ],
+  "publicApiSurface": [
+    "Observable",
+    "Observable.of()",
+    "Observable.from()",
+    "Observable.prototype.subscribe()",
+    "Observable.prototype.forEach()",
+    "Observable.prototype.pull()",
+    "pipe()",
+    "EventBus",
+    "createEventDispatcher()",
+    "waitForEvent()",
+    "withReplay()",
+    "ObservableError",
+    "isObservableError()",
+    "assertObservableError()",
+    "createOperator()",
+    "createStatefulOperator()",
+    "fromStreamPair()",
+    "fromObservableOperator()",
+    "map()",
+    "filter()",
+    "scan()",
+    "take()",
+    "drop()",
+    "find()",
+    "findIndex()",
+    "first()",
+    "elementAt()",
+    "mergeMap()",
+    "concatMap()",
+    "switchMap()",
+    "debounce()",
+    "throttle()",
+    "delay()",
+    "timeout()",
+    "withLatestFrom()",
+    "combineLatestWith()",
+    "zipWith()",
+    "raceWith()",
+    "changed()",
+    "unique()",
+    "catchErrors()",
+    "ignoreErrors()",
+    "mapErrors()",
+    "tapError()"
+  ]
+}

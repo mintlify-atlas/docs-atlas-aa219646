@@ -1,0 +1,326 @@
+---
+title: "Combination operators: mergeMap, switchMap, and more"
+description: "Reference for operators that start inner Observables per source value or coordinate multiple sources with mergeMap, switchMap, concatMap, and more."
+---
+
+Combination operators handle two distinct jobs. The first group — `mergeMap`, `concatMap`, and `switchMap` — takes each outer source value and starts an inner Observable from it, then forwards the inner results according to a concurrency policy. The second group — `withLatestFrom`, `combineLatestWith`, `zipWith`, and `raceWith` — coordinates a primary source with one or more companion Observables to produce combined outputs. All combination operators use `errorMode: "pass-through"`, so errors from both the outer source and any inner stream flow downstream as `ObservableError` values without terminating the pipeline.
+
+---
+
+## mergeMap
+
+Starts a follow-up Observable for each source value and lets multiple inner Observables run concurrently. Results from all active inner streams are merged into a single output stream as they arrive.
+
+```typescript
+function mergeMap<T, R>(
+  project: (value: ExcludeError<T>, index: number) => SpecObservable<R>,
+  concurrent?: number,
+): Operator<T | ObservableError, R | ObservableError>
+```
+
+`mergeMap` is the stream equivalent of `Promise.all(items.map(project))`, except results can arrive in any order. When the optional `concurrent` limit is set, outer values that exceed the limit are buffered and launched as active inner streams complete.
+
+<ParamField path="project" type="(value: ExcludeError<T>, index: number) => SpecObservable<R>" required>
+  Function that receives each data value and returns an inner Observable. Errors
+  from the outer source skip this function and flow downstream directly.
+</ParamField>
+
+<ParamField path="concurrent" type="number">
+  Maximum number of inner Observables that may run at the same time. Defaults to
+  `Infinity` (all inner streams run concurrently). Set to `1` to match
+  `concatMap` behavior.
+</ParamField>
+
+```typescript
+import { pipe, mergeMap, from } from "@okikio/observables";
+
+// Fetch all users in parallel — results arrive as each resolves
+pipe(
+  from([1, 2, 3]),
+  mergeMap((id) => fromPromise(fetch(`/api/users/${id}`).then((r) => r.json()))),
+).subscribe(console.log);
+```
+
+```typescript
+// Limit to 3 concurrent uploads
+pipe(
+  fileList,
+  mergeMap((file) => uploadFile(file), 3),
+).subscribe(({ name, url }) => console.log("Uploaded:", name, url));
+```
+
+<Warning>
+  Because inner Observables run concurrently, results may arrive out of source
+  order. Use `concatMap` when order matters.
+</Warning>
+
+---
+
+## concatMap
+
+Starts follow-up Observables one at a time, in source order. The next inner Observable only starts after the current one completes.
+
+```typescript
+function concatMap<T, R>(
+  project: (value: ExcludeError<T>, index: number) => SpecObservable<R>,
+): Operator<T | ObservableError, R | ObservableError>
+```
+
+`concatMap` is implemented as `mergeMap(project, 1)`. It is the stream equivalent of a sequential `for...of` loop with `await` inside it. Reach for it when order matters more than throughput — for example, when each step depends on the previous step's output, or when the server requires serial requests.
+
+<ParamField path="project" type="(value: ExcludeError<T>, index: number) => SpecObservable<R>" required>
+  Function that receives each data value in arrival order and returns the next
+  inner Observable to run. The next call only happens after the previous inner
+  Observable completes.
+</ParamField>
+
+```typescript
+import { pipe, concatMap, from } from "@okikio/observables";
+
+// Run migrations in strict order
+pipe(
+  from(migrationList),
+  concatMap((migration) => runMigration(migration)),
+).subscribe((result) => console.log("Applied:", result.name));
+```
+
+```typescript
+// Process a playlist sequentially — each track plays before the next starts
+pipe(
+  trackIds,
+  concatMap((id) => playTrack(id)),
+).subscribe(onTrackComplete);
+```
+
+---
+
+## switchMap
+
+Starts a new inner Observable for each source value and cancels the previous inner Observable before starting the new one. Only one inner Observable is active at any time.
+
+```typescript
+function switchMap<T, R>(
+  project: (value: ExcludeError<T>, index: number) => SpecObservable<R>,
+): Operator<T | ObservableError, R | ObservableError>
+```
+
+`switchMap` is the right choice when only the latest request matters and older in-flight work should be abandoned. Search boxes are the canonical example: a new query should replace any previous in-flight request, because the old result is no longer relevant.
+
+<ParamField path="project" type="(value: ExcludeError<T>, index: number) => SpecObservable<R>" required>
+  Function that receives each data value and returns an inner Observable. When a
+  new outer value arrives, the currently active inner Observable is cancelled
+  before this function is called again.
+</ParamField>
+
+```typescript
+import { pipe, switchMap, debounce, from } from "@okikio/observables";
+
+// Classic live-search: only the latest query's response reaches the UI
+pipe(
+  searchInput$,
+  debounce(300),
+  switchMap((query) => fromPromise(searchAPI(query))),
+).subscribe(renderResults);
+```
+
+```typescript
+// Route changes cancel previous page data loads
+pipe(
+  routeChange$,
+  switchMap((route) => loadPageData(route.path)),
+).subscribe(renderPage);
+```
+
+<AccordionGroup>
+  <Accordion title="mergeMap vs concatMap vs switchMap: choosing the right one">
+    | | `mergeMap` | `concatMap` | `switchMap` |
+    |---|---|---|---|
+    | Concurrency | Many inner streams at once | One at a time, queued | One at a time, previous cancelled |
+    | Result order | Arrival order (not source order) | Source order guaranteed | Source order (only latest completes) |
+    | Old work cancelled? | No | No | Yes |
+    | Best for | Parallel fetches, bulk uploads | Ordered migrations, sequential steps | Search inputs, route changes, live data |
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## withLatestFrom
+
+Emits each source value paired with the most recent value from every companion Observable. The source controls when outputs happen; companion Observables only update the cached latest value.
+
+```typescript
+function withLatestFrom<T, TOthers extends readonly unknown[]>(
+  ...others: CombinationSources<TOthers>
+): Operator<
+  T | ObservableError,
+  CombinationTuple<ExcludeError<T>, TOthers> | ObservableError
+>
+```
+
+`withLatestFrom` waits until every companion has emitted at least one value. After that gate opens, each source value produces a tuple `[sourceValue, ...latestCompanionValues]`. Source values that arrive before all companions have emitted are silently dropped.
+
+<ParamField path="others" type="...CombinationSources<TOthers>" required>
+  One or more companion Observables. Their latest values are cached in the
+  background. Errors from companions are forwarded downstream as `ObservableError`.
+</ParamField>
+
+```typescript
+import { pipe, withLatestFrom, from } from "@okikio/observables";
+
+// Attach the current user to every action
+pipe(
+  actions$,
+  withLatestFrom(currentUser$),
+  map(([action, user]) => ({ ...action, userId: user.id })),
+).subscribe(dispatchWithUser);
+```
+
+```typescript
+// Tag each sensor reading with the latest calibration
+pipe(
+  sensorReadings$,
+  withLatestFrom(calibration$, config$),
+  map(([reading, cal, cfg]) => normalize(reading, cal, cfg)),
+).subscribe(processReading);
+```
+
+---
+
+## combineLatestWith
+
+Emits a full tuple of latest values whenever the primary source or any companion Observable emits a new value. All sources must have emitted at least one value before any output is produced.
+
+```typescript
+function combineLatestWith<T, TOthers extends readonly unknown[]>(
+  ...others: CombinationSources<TOthers>
+): Operator<
+  T | ObservableError,
+  CombinationTuple<ExcludeError<T>, TOthers> | ObservableError
+>
+```
+
+Unlike `withLatestFrom`, where only the primary source triggers output, `combineLatestWith` re-emits on every update from every source. This makes it suitable for derived state that should update whenever any input changes.
+
+<ParamField path="others" type="...CombinationSources<TOthers>" required>
+  One or more companion Observables that participate as equal partners. A new
+  tuple is emitted whenever any participant produces a new value, as long as all
+  have emitted at least once.
+</ParamField>
+
+```typescript
+import { pipe, combineLatestWith, from } from "@okikio/observables";
+
+// Recompute whenever either price or quantity changes
+pipe(
+  price$,
+  combineLatestWith(quantity$),
+  map(([price, qty]) => price * qty),
+).subscribe(updateTotal);
+```
+
+```typescript
+// Form validity depends on all fields being valid simultaneously
+pipe(
+  emailValid$,
+  combineLatestWith(passwordValid$, termsAccepted$),
+  map(([email, password, terms]) => email && password && terms),
+).subscribe(setSubmitEnabled);
+```
+
+<AccordionGroup>
+  <Accordion title="withLatestFrom vs combineLatestWith">
+    | | `withLatestFrom` | `combineLatestWith` |
+    |---|---|---|
+    | What triggers output? | Only the primary source | Any participant |
+    | Companions act as | Background cache | Equal partners |
+    | Best for | Annotating source values with side-channel data | Reactive derived state |
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## zipWith
+
+Pairs source values with companion values in strict arrival order. Emits a tuple only when every source has produced a value for the same position. Terminates as soon as the shortest source completes.
+
+```typescript
+function zipWith<T, TOthers extends readonly unknown[]>(
+  ...others: CombinationSources<TOthers>
+): Operator<
+  T | ObservableError,
+  CombinationTuple<ExcludeError<T>, TOthers> | ObservableError
+>
+```
+
+`zipWith` is queue-based rather than latest-value-based. Each source's values are buffered in order, and a tuple is emitted only once a value is available at every position. If any source completes without producing a value for a given position, the operator terminates.
+
+<ParamField path="others" type="...CombinationSources<TOthers>" required>
+  One or more companion Observables to align by arrival order. Each must produce
+  a value for position N before the Nth tuple is emitted.
+</ParamField>
+
+```typescript
+import { pipe, zipWith, from } from "@okikio/observables";
+
+// Pair questions with answers in order
+pipe(
+  questions$,
+  zipWith(answers$),
+  map(([question, answer]) => ({ question, answer })),
+).subscribe(displayPair);
+```
+
+```typescript
+// Stitch together sequential chunks from two data streams
+pipe(
+  chunkA$,
+  zipWith(chunkB$),
+  map(([a, b]) => merge(a, b)),
+).subscribe(processChunk);
+```
+
+<Note>
+  `zipWith` terminates as soon as the source or any companion runs out of
+  values, even if other sources still have data queued. Use `combineLatestWith`
+  if you want to keep emitting as long as any source is active.
+</Note>
+
+---
+
+## raceWith
+
+Mirrors whichever Observable — the primary source or one of its companions — emits the first value. All losing Observables are cancelled immediately.
+
+```typescript
+function raceWith<T, TOthers extends readonly unknown[]>(
+  ...others: CombinationSources<TOthers>
+): Operator<T | ObservableError, ExcludeError<T> | TOthers[number] | ObservableError>
+```
+
+`raceWith` is useful when you have multiple possible sources for the same data and only the fastest one matters. Once a winner is determined, it drives all future output; the losers are cancelled and their values are ignored.
+
+<ParamField path="others" type="...CombinationSources<TOthers>" required>
+  One or more companion Observables racing against the primary source. The first
+  to emit a value wins; all others are cancelled.
+</ParamField>
+
+```typescript
+import { pipe, raceWith, from } from "@okikio/observables";
+
+// Use whichever cache or network responds first
+pipe(
+  networkRequest$,
+  raceWith(cacheHit$),
+).subscribe(renderData);
+```
+
+```typescript
+// Timeout race: resolve with data or a timeout error, whichever comes first
+pipe(
+  apiCall$,
+  raceWith(timeout$(5000)),
+).subscribe({
+  next: (data) => render(data),
+  error: (err) => showError(err),
+});
+```

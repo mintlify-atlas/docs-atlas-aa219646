@@ -1,0 +1,153 @@
+---
+title: "Install @okikio/observables"
+description: "Install @okikio/observables via npm, pnpm, yarn, bun, Deno, JSR bridge, or CDN. Supports Node 16+, Deno 1.0+, Bun 1.0+, and modern browsers."
+---
+
+`@okikio/observables` is published to both [npm](https://www.npmjs.com/package/@okikio/observables) and [JSR](https://jsr.io/@okikio/observables), so you can install it with whichever package manager your project already uses. Pick the tab that matches your runtime.
+
+## Install the package
+
+<CodeGroup>
+
+```bash npm
+npm install @okikio/observables
+```
+
+```bash pnpm
+pnpm add @okikio/observables
+```
+
+```bash yarn
+yarn add @okikio/observables
+```
+
+```bash bun
+bun add @okikio/observables
+```
+
+```bash deno
+deno add jsr:@okikio/observables
+```
+
+```bash jsr (npx)
+npx jsr add @okikio/observables
+```
+
+</CodeGroup>
+
+### JSR bridge for pnpm, yarn, and bun
+
+If you prefer to pull from JSR directly rather than the npm registry:
+
+<CodeGroup>
+
+```bash pnpm
+pnpm add jsr:@okikio/observables
+```
+
+```bash yarn
+yarn add @okikio/observables@jsr:latest
+```
+
+```bash bun
+bunx jsr add @okikio/observables
+```
+
+</CodeGroup>
+
+### CDN / browser (no build step)
+
+Import directly from [esm.sh](https://esm.sh) for browser environments or quick prototypes:
+
+```typescript
+import { map, Observable, pipe } from "https://esm.sh/jsr/@okikio/observables";
+```
+
+<Note>
+  The CDN URL pulls the current version from JSR through esm.sh. Pin a specific version in production by appending `@1.4.0` to the package name.
+</Note>
+
+### Deno without `deno add`
+
+You can also import directly by specifier without a lockfile entry:
+
+```typescript
+import { map, Observable, pipe } from "jsr:@okikio/observables";
+```
+
+## Import the library
+
+After installation, import from the package root. Named exports are tree-shakeable, so bundlers only include what you use.
+
+```typescript
+import { filter, map, Observable, pipe } from "@okikio/observables";
+```
+
+For subpath imports, the package exposes dedicated entry points:
+
+```typescript
+// Operators only (smallest possible import for operator-heavy apps)
+import { map, filter, debounce } from "@okikio/observables/operators";
+
+// Event primitives
+import { EventBus, createEventDispatcher } from "@okikio/observables/events";
+
+// Error utilities
+import { ObservableError, catchErrors } from "@okikio/observables/error";
+```
+
+## TypeScript setup
+
+No extra configuration is needed. The package ships TypeScript source and full type declarations for all exports.
+
+<Info>
+  `using` declarations (for automatic subscription cleanup) require `"target": "ES2022"` or later and `"lib"` to include `"ES2022"` in your `tsconfig.json`. If you see errors about `Symbol.dispose`, add `"ES2022"` to your `lib` array.
+</Info>
+
+```json tsconfig.json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM"]
+  }
+}
+```
+
+## Browser support
+
+| Chrome | Edge | Firefox | Safari | Node | Deno | Bun |
+|--------|------|---------|--------|------|------|-----|
+| 80+ | 80+ | 72+ | 13+ | 16+ | 1.0+ | 1.0+ |
+
+<Note>
+  `Symbol.dispose` and `using` declarations require Node 18.18+, Deno 1.38+, or a polyfill in older environments. The core Observable API works in all supported runtimes without polyfills.
+</Note>
+
+## Verify the installation
+
+Run this snippet to confirm the package is installed and importing correctly:
+
+```typescript
+import { filter, map, Observable, pipe } from "@okikio/observables";
+
+const result = pipe(
+  Observable.of(1, 2, 3, 4),
+  filter((n) => n % 2 === 0),
+  map((n) => n * 10),
+);
+
+result.subscribe((n) => console.log(n));
+// 20
+// 40
+```
+
+If you see `20` and `40` in the console, you're ready to build pipelines.
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Build your first real pipeline with step-by-step instructions.
+  </Card>
+  <Card title="Core concepts" icon="book" href="/concepts/observables">
+    Learn how Observables, subscriptions, and operators fit together.
+  </Card>
+</CardGroup>

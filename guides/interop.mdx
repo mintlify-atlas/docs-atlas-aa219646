@@ -1,0 +1,228 @@
+---
+title: "Interoperability with RxJS and Web Streams"
+description: "Bridge @okikio/observables with RxJS operators and Web Streams using fromStreamPair and fromObservableOperator adapter helpers without rewriting pipelines."
+---
+
+`@okikio/observables` is built on Web Streams internally, which gives it natural access to the full Web Platform transform ecosystem. It also ships two focused adapter helpers that let you pull RxJS operator functions into a pipeline without rewriting them, and wrap any readable/writable stream pair as a normal operator. This page covers when and how to use both, along with the `Observable.from()` entry points for other Observable-compatible libraries.
+
+## fromStreamPair(): Web Streams transforms as operators
+
+Platform transforms like `CompressionStream`, `DecompressionStream`, and `TextDecoderStream` expose a writable input and a readable output. `fromStreamPair()` turns that shape into a normal `Operator` so it slots into `pipe()` alongside any other operator.
+
+```typescript
+import { fromStreamPair, Observable, pipe } from "@okikio/observables";
+
+// Wrap the CompressionStream constructor as a reusable operator
+const gzip = fromStreamPair<Uint8Array, Uint8Array>(
+  () => new CompressionStream("gzip"),
+);
+
+const compressed = pipe(
+  Observable.of(new TextEncoder().encode("hello world")),
+  gzip,
+);
+
+compressed.subscribe((chunk) => console.log("Compressed chunk:", chunk));
+```
+
+The factory function passed to `fromStreamPair()` is called once per operator application—each subscription gets a fresh stream pair. That preserves the cold Observable semantics of the surrounding pipeline.
+
+```typescript
+// Text decoding pipeline — bytes in, strings out
+const decode = fromStreamPair<Uint8Array, string>(
+  () => new TextDecoderStream(),
+);
+
+// Decompression pipeline
+const gunzip = fromStreamPair<Uint8Array, Uint8Array>(
+  () => new DecompressionStream("gzip"),
+);
+
+// Chain multiple Web Streams transforms in one pipeline
+const readable = pipe(
+  compressedByteStream,
+  gunzip,  // decompress first
+  decode,  // then decode bytes to strings
+);
+
+for await (const line of readable) {
+  console.log(line);
+}
+```
+
+<Tip>
+  `fromStreamPair()` is intentionally minimal. It does not add backpressure
+  handling or error wrapping on top of what the platform transform provides.
+  If the platform transform throws, that error surfaces as a stream error rather
+  than as an `ObservableError` value.
+</Tip>
+
+## fromObservableOperator(): RxJS operators in a pipeline
+
+RxJS operator functions are functions from one Observable-like source to another Observable-like result. `fromObservableOperator()` bridges that shape into the `Operator` contract this library uses.
+
+```typescript
+import { fromObservableOperator, Observable, pipe } from "@okikio/observables";
+import { from as rxFrom, map as rxMap, pipe as rxPipe, take as rxTake } from "rxjs";
+
+const rxStage = fromObservableOperator<number, number>(
+  rxPipe(
+    rxMap((value) => value + 1),
+    rxTake(2),
+  ),
+  { sourceAdapter: (source) => rxFrom(source) },
+);
+
+const result = pipe(Observable.of(1, 2, 3), rxStage);
+
+result.subscribe(console.log);
+// 2
+// 3
+```
+
+### The sourceAdapter option
+
+RxJS operator functions expect an RxJS `Observable` on their input side. `fromObservableOperator()` receives a native `Observable` from this library, so you need to tell it how to convert that source before the RxJS operator runs. That is what `sourceAdapter` does.
+
+```typescript
+{ sourceAdapter: (source) => rxFrom(source) }
+//                ^—— native Observable → RxJS Observable
+```
+
+On the output side, `fromObservableOperator()` accepts either a normal `Observable.from()`-compatible value or a direct subscribable returned by RxJS, so no adapter is needed there.
+
+### Aliasing imports when both ecosystems coexist
+
+Several operator names exist in both this library and RxJS (`map`, `filter`, `pipe`, `switchMap`, `mergeMap`). When both are in the same file, alias the RxJS imports.
+
+```typescript
+import {
+  filter,
+  fromObservableOperator,
+  map,
+  Observable,
+  pipe,
+} from "@okikio/observables";
+import {
+  from as rxFrom,
+  map as rxMap,
+  pipe as rxPipe,
+  take as rxTake,
+  debounceTime as rxDebounceTime,
+} from "rxjs";
+
+// Use this library's operators for most stages
+const result = pipe(
+  Observable.of(1, 2, 3, 4),
+  filter((n) => n % 2 === 0),         // @okikio/observables filter
+  map((n) => n * 10),                  // @okikio/observables map
+  fromObservableOperator<number, number>(
+    rxPipe(
+      rxMap((n) => n + 1),             // RxJS map
+      rxDebounceTime(50),              // RxJS-only operator
+      rxTake(1),                       // RxJS take
+    ),
+    { sourceAdapter: (source) => rxFrom(source) },
+  ),
+);
+```
+
+### Error handling across the boundary
+
+If the RxJS subscribable throws during subscription setup, `fromObservableOperator()` catches that failure and wraps it as an `ObservableError` value instead of tearing down the readable side immediately. This keeps the same buffered error behavior as the rest of the library.
+
+```typescript
+const failingStage = fromObservableOperator<number, number>(
+  (source) => {
+    throw new Error("RxJS setup failure");
+  },
+  { sourceAdapter: (source) => rxFrom(source) },
+);
+
+pipe(
+  Observable.of(1, 2, 3),
+  failingStage,
+  catchErrors(-1), // catches the ObservableError from the failed setup
+).subscribe(console.log);
+// -1  (the fallback value)
+```
+
+## Observable.from(): converting other inputs
+
+`Observable.from()` is the general-purpose entry point for turning other async values into Observables. It handles arrays, iterables, async iterables, Promises, and objects that implement `Symbol.observable`.
+
+```typescript
+import { Observable } from "@okikio/observables";
+
+// From an array (synchronous)
+Observable.from([1, 2, 3]).subscribe(console.log);
+
+// From a Promise
+Observable.from(Promise.resolve("done")).subscribe(console.log);
+
+// From an async iterable (ReadableStream, async generator, etc.)
+async function* counter() {
+  for (let i = 0; i < 5; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    yield i;
+  }
+}
+Observable.from(counter()).subscribe(console.log);
+
+// From a Map or Set
+Observable.from(new Set([1, 2, 3])).subscribe(console.log);
+```
+
+### Symbol.observable interop
+
+Objects that implement `[Symbol.observable]()` can be passed to `Observable.from()`. This is the TC39 interop mechanism shared by RxJS and other Observable libraries.
+
+```typescript
+// Any RxJS Observable works via Symbol.observable
+import { of as rxOf } from "rxjs";
+
+const rxSource = rxOf(10, 20, 30);
+
+// Observable.from() detects [Symbol.observable] and delegates
+Observable.from(rxSource).subscribe(console.log);
+// 10, 20, 30
+```
+
+This library's own Observables also implement `[Symbol.observable]()`, which makes them compatible as inputs to RxJS operators and other libraries that follow the same protocol.
+
+## When to use interop vs. native operators
+
+<CardGroup cols={2}>
+  <Card title="Prefer native operators when" icon="check">
+    - A built-in operator already covers the behavior
+    - Throughput is the primary concern—interop adds an adapter boundary
+    - You want consistent error wrapping behavior across the pipeline
+  </Card>
+  <Card title="Use interop helpers when" icon="puzzle">
+    - You are migrating from RxJS incrementally and want to reuse existing operator chains
+    - A platform transform (`CompressionStream`, `TextDecoderStream`) does exactly what you need
+    - A specific RxJS operator has no direct equivalent in this library
+  </Card>
+</CardGroup>
+
+<Note>
+  Interop helpers are intentionally thin but they do add one adaptation
+  boundary. For the majority of pipelines that use built-in operators,
+  there is no interop overhead at all. Reserve `fromStreamPair()` and
+  `fromObservableOperator()` for cases where reusing an existing transform
+  or operator saves more code than the adapter costs in throughput.
+</Note>
+
+### Operator name mapping from RxJS
+
+Some operators share the same name in both libraries. Others map by intent:
+
+| @okikio/observables | RxJS equivalent | Note |
+|---|---|---|
+| `changed()` | `distinctUntilChanged()` | Drops consecutive duplicate values |
+| `catchErrors(fallback)` | `catchError(() => of(fallback))` | Replaces errors with a fallback value |
+| `ignoreErrors()` | `catchError(() => EMPTY)` | Silently drops errors |
+| `scan(fn, seed)` | `scan(fn, seed)` | Identical API |
+| `switchMap(fn)` | `switchMap(fn)` | Identical API |
+| `mergeMap(fn)` | `mergeMap(fn)` | Identical API |
+| `concatMap(fn)` | `concatMap(fn)` | Identical API |

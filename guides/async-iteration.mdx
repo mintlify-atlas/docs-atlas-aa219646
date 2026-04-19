@@ -1,0 +1,188 @@
+---
+title: "Async iteration and backpressure with pull()"
+description: "Use for await...of and pull() to consume Observables with backpressure and flow control so fast producers never silently bloat memory."
+---
+
+`subscribe()` is push-based: the producer decides when to emit and the consumer reacts as fast as it can. When the consumer is slower than the producer, values accumulate in memory until the process runs out of it. Async iteration flips this: the consumer asks for the next value only when it is ready, and the producer pauses when the consumer falls behind. This is backpressure, and it is built into `@okikio/observables` through the `pull()` method and `for await...of` support.
+
+## subscribe() vs. async iteration
+
+<CardGroup cols={2}>
+  <Card title="Use subscribe() when" icon="zap">
+    - The consumer is fast enough to keep up with the producer
+    - You need to run multiple side effects in parallel
+    - The pipeline ends with a long-lived UI update
+    - You want a fire-and-forget subscription
+  </Card>
+  <Card title="Use async iteration when" icon="timer">
+    - Processing each value is async and slow
+    - The producer can emit faster than the consumer can process
+    - You are iterating over a large dataset or file
+    - You want to use `break` to stop early without unsubscribing manually
+  </Card>
+</CardGroup>
+
+## for await...of on an Observable
+
+Every Observable implements `Symbol.asyncIterator`, so you can iterate it directly. The default internal buffer holds up to 64 values before backpressure kicks in.
+
+```typescript
+import { Observable } from "@okikio/observables";
+
+const observable = Observable.from([1, 2, 3, 4, 5]);
+
+for await (const value of observable) {
+  console.log(value);
+  // Simulate slow consumer
+  await new Promise((r) => setTimeout(r, 100));
+}
+// 1, 2, 3, 4, 5 — emitted at the consumer's pace
+```
+
+When you `break` out of a `for await...of` loop, the underlying iterator's `return()` is called, which cancels the Observable subscription and runs teardown.
+
+```typescript
+for await (const event of webSocketObservable) {
+  if (event.type === "done") break; // subscription cleaned up automatically
+  process(event);
+}
+```
+
+## pull() with custom buffer sizing
+
+`observable.pull(options)` gives you explicit control over the buffer. The `highWaterMark` setting determines how many values the producer is allowed to get ahead of the consumer before it pauses.
+
+```typescript
+import { Observable } from "@okikio/observables";
+
+const bigDataStream = new Observable<Uint8Array>((observer) => {
+  // Produces chunks as fast as possible
+  streamChunksFrom(file, observer);
+  return () => file.close();
+});
+
+// Only buffer up to 4 chunks at a time
+for await (const chunk of bigDataStream.pull({ strategy: { highWaterMark: 4 } })) {
+  await processChunk(chunk); // slow async work — producer pauses when buffer fills
+}
+```
+
+When the buffer reaches `highWaterMark`, the Web Streams backpressure mechanism signals the producer to pause. The producer resumes automatically once the consumer reads a value from the buffer.
+
+## How backpressure works
+
+```text
+Producer:  emit → emit → emit → PAUSE ← buffer full (highWaterMark=4)
+Buffer:    [v1, v2, v3, v4]
+Consumer:  read ←──────────── resumes producer
+Buffer:    [v2, v3, v4]
+Producer:  emit → emit → PAUSE ← buffer full again
+```
+
+Without backpressure (the default `subscribe()` path), the producer never pauses and the buffer grows unboundedly if the consumer is slow. With `pull()`, memory usage stays bounded by `highWaterMark × itemSize`.
+
+## Buffer sizing guide
+
+Choose a buffer size based on the trade-off between memory usage and throughput:
+
+| Scenario | Recommended highWaterMark | Reasoning |
+|---|---|---|
+| Large binary items (video, large JSON) | 1–4 | Each item is big; tight buffer limits peak memory |
+| General async processing | 8–32 | Good balance of throughput and memory |
+| Small items, high throughput | 64–256 | Default range; small items make large buffers cheap |
+| Fire-and-forget, no backpressure needed | 64 (default via `for await...of`) | Use subscribe() instead |
+
+```typescript
+// Memory-constrained: process one large file chunk at a time
+for await (const chunk of largeFileStream.pull({ strategy: { highWaterMark: 1 } })) {
+  await uploadChunk(chunk);
+}
+
+// Balanced: general async processing
+for await (const record of dbResultStream.pull({ strategy: { highWaterMark: 16 } })) {
+  await saveRecord(record);
+}
+
+// High-throughput, small items
+for await (const event of fastStream.pull({ strategy: { highWaterMark: 128 } })) {
+  await processFast(event);
+}
+```
+
+## Streaming file processing example
+
+```typescript
+import { Observable, pipe, map, filter } from "@okikio/observables";
+
+function readFileChunks(path: string): Observable<Uint8Array> {
+  return new Observable((observer) => {
+    const file = await Deno.open(path);
+    const reader = file.readable.getReader();
+
+    (async () => {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) { observer.complete(); break; }
+          observer.next(value);
+        }
+      } catch (err) {
+        observer.error(err);
+      } finally {
+        reader.releaseLock();
+        file.close();
+      }
+    })();
+
+    return () => reader.cancel();
+  });
+}
+
+// Process a large log file without loading it all into memory
+const logStream = pipe(
+  readFileChunks("/var/log/app.log"),
+  map((chunk) => new TextDecoder().decode(chunk)),
+  filter((line) => line.includes("ERROR")),
+);
+
+let errorCount = 0;
+for await (const errorLine of logStream.pull({ strategy: { highWaterMark: 8 } })) {
+  errorCount++;
+  await writeErrorLog(errorLine);
+}
+
+console.log(`Found ${errorCount} error lines`);
+```
+
+## forEach() as a Promise-based alternative
+
+`forEach()` is a middle ground between `subscribe()` and `for await...of`. It processes values sequentially with a callback and returns a Promise that resolves when the source completes or rejects if an error occurs.
+
+```typescript
+import { Observable } from "@okikio/observables";
+
+await Observable.of(1, 2, 3).forEach((value, index) => {
+  console.log(index, value);
+});
+// 0 1
+// 1 2
+// 2 3
+
+// With cancellation
+const controller = new AbortController();
+
+await observable.forEach(
+  async (value) => {
+    await processValue(value);
+  },
+  { signal: controller.signal },
+);
+```
+
+`forEach()` does not apply Web Streams backpressure the way `pull()` does. If you need to pause the producer while processing each value asynchronously, use `pull()` instead.
+
+<Tip>
+  Use `forEach()` when you have a finite Observable and want a clean
+  `await`-able result. Use `pull()` when you need explicit buffer control or
+  when the producer can significantly outpace the consumer.
+</Tip>

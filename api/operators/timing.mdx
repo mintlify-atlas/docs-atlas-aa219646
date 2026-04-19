@@ -1,0 +1,246 @@
+---
+title: "Timing operators: debounce, throttle, and delay"
+description: "Reference for time-based operators that control when values move downstream, including debounce, throttle, delay, delayEach, and timeout."
+---
+
+Timing operators change _when_ values move downstream, not _what_ those values are. Use them when the data is already correct but the schedule is wrong: typing events arrive too fast for a network request, scroll events overwhelm a layout function, or a promise is taking so long that a stale result would be worse than an error. The four main operators have distinct timeline behaviors that are easy to compare side by side:
+
+```
+source:     a-b-c------d-
+delay(3):   ---abc-----d-
+debounce:   --------c---d
+throttle:   a---c------d-
+```
+
+`delay` shifts the whole stream forward by one fixed pause. `debounce` waits for silence and emits only the final value in a burst. `throttle` emits the first value in a window and schedules the last queued value for the next slot. All timing operators use `errorMode: "pass-through"`, so errors are forwarded immediately without waiting for any timer to expire.
+
+---
+
+## delay
+
+Waits once, then releases all buffered values and continues at the original spacing.
+
+```typescript
+function delay<T>(
+  ms: number,
+): Operator<T | ObservableError, T | ObservableError>
+```
+
+The first value starts the timer. Values that arrive during the delay are buffered and released in arrival order as soon as the delay expires. After that initial wait, all subsequent values are forwarded immediately. If the source completes before the timer fires, the buffer is flushed on stream completion.
+
+<ParamField path="ms" type="number" required>
+  Delay duration in milliseconds. Applied once to the entire stream, not to each
+  individual value.
+</ParamField>
+
+```typescript
+import { pipe, delay, from } from "@okikio/observables";
+
+// Values emitted after a 500 ms startup pause
+pipe(
+  from([1, 2, 3]),
+  delay(500),
+).subscribe(console.log);
+// (500 ms later) 1, 2, 3
+```
+
+<Note>
+  `delay` shifts the start of the stream, not each individual item. For
+  per-item delays use `delayEach`.
+</Note>
+
+<Tip>
+  Use `delay` to align animation sequences, simulate startup latency in tests,
+  or stagger the initial load of a UI component.
+</Tip>
+
+---
+
+## delayEach
+
+Delays each value independently by the same fixed amount, as if every value carries its own timer.
+
+```typescript
+function delayEach<T>(
+  ms: number,
+): Operator<T | ObservableError, T | ObservableError>
+```
+
+Unlike `delay`, which waits once for the whole stream, `delayEach` schedules a separate timer for every arriving value. Values that arrive close together are still emitted close together, just shifted forward in time. If the stream is cancelled, all pending timers are cleared immediately.
+
+<ParamField path="ms" type="number" required>
+  Delay in milliseconds applied to each individual value independently.
+</ParamField>
+
+```typescript
+import { pipe, delayEach, from } from "@okikio/observables";
+
+// Each value is delayed by 200 ms independently
+pipe(
+  from([1, 2, 3]),
+  delayEach(200),
+).subscribe(console.log);
+// (200 ms later) 1
+// (200 ms later) 2
+// (200 ms later) 3
+```
+
+<AccordionGroup>
+  <Accordion title="delay vs delayEach">
+    | | `delay` | `delayEach` |
+    |---|---|---|
+    | Timer count | One timer for the whole stream | One timer per value |
+    | Values emitted close together? | Yes, in a burst after the delay | Yes, still in a burst (just shifted) |
+    | Per-item spacing preserved? | Yes, after the initial pause | Yes |
+    | Best for | Startup latency, animation sync | Staggered reveals, throttled APIs |
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## debounce
+
+Waits for a quiet period after each value, then emits only the most recent one. Intermediate values that arrive during the quiet period are discarded.
+
+```typescript
+function debounce<T>(
+  ms: number,
+): Operator<T | ObservableError, T | ObservableError>
+```
+
+Every incoming value resets the timer. Only the value present when the timer finally expires is forwarded downstream. If the source completes while the timer is still running, the buffered value is emitted immediately. Errors bypass the timer and are forwarded immediately.
+
+<ParamField path="ms" type="number" required>
+  Quiet-period duration in milliseconds. The timer resets with each new value.
+</ParamField>
+
+```typescript
+import { pipe, debounce, switchMap, from } from "@okikio/observables";
+
+// Classic search-input pattern
+const searchResults = pipe(
+  keystrokes$,             // Emits on every keystroke
+  debounce(300),           // Wait for 300 ms of silence
+  switchMap((query) => fetchResults(query)),
+);
+```
+
+```typescript
+// Debounce window resize to avoid expensive recalculations
+pipe(
+  windowResize$,
+  debounce(150),
+  map(({ width, height }) => calculateLayout(width, height)),
+).subscribe(renderLayout);
+```
+
+<Tip>
+  300 ms is a common debounce duration for search inputs. Shorter values (100–
+  150 ms) work well for resize and other UI events that need a slightly faster
+  response.
+</Tip>
+
+<Warning>
+  Debouncing means some values are silently dropped. Only use it when
+  intermediate values are not needed — for example, search queries where only
+  the final typed string matters.
+</Warning>
+
+---
+
+## throttle
+
+Emits at most one value per time window. While in the cooldown period, the latest value is held and released at the start of the next window.
+
+```typescript
+function throttle<T>(
+  ms: number,
+): Operator<T | ObservableError, T | ObservableError>
+```
+
+The first value in a window is emitted immediately. If more values arrive before the window expires, only the most recent one is queued for the next slot. This means you always see the leading edge of a burst and then the latest value after each interval, rather than every intermediate value. Errors skip the throttle window and are forwarded immediately.
+
+<ParamField path="ms" type="number" required>
+  Window duration in milliseconds. At most one value is emitted per window.
+</ParamField>
+
+```typescript
+import { pipe, throttle, from } from "@okikio/observables";
+
+// Limit scroll-position updates to once per 100 ms
+pipe(
+  scrollPosition$,
+  throttle(100),
+  map(({ y }) => Math.round(y / window.innerHeight * 100)),
+).subscribe(updateProgressBar);
+```
+
+```typescript
+// Throttle pointer-move to protect expensive hit-test logic
+pipe(
+  pointerMove$,
+  throttle(16),  // ~60 fps
+  map(({ x, y }) => hitTest(x, y)),
+).subscribe(highlightElement);
+```
+
+<AccordionGroup>
+  <Accordion title="debounce vs throttle">
+    | Scenario | Use |
+    |---|---|
+    | Search input — only the final typed value matters | `debounce` |
+    | Scroll / resize — need regular updates, not every frame | `throttle` |
+    | Form auto-save — save after typing stops | `debounce` |
+    | Progress bar — update on movement but cap frequency | `throttle` |
+    | Pointer tracking — smooth but rate-limited | `throttle` |
+    | Validation on blur / pause | `debounce` |
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## timeout
+
+Races each promise-like value against a timer. If the value does not resolve within the allowed time, it is replaced with an `ObservableError` wrapping a timeout error. Non-promise values pass through immediately.
+
+```typescript
+function timeout<T>(
+  ms: number,
+): Operator<T | PromiseLike<T> | ObservableError, T | ObservableError>
+```
+
+`timeout` is designed for streams of async work where an operation hanging indefinitely is worse than surfacing a time-limit error. It accepts any `PromiseLike` value and races it against the timer. If the promise resolves in time, the resolved value is forwarded. If the timer fires first, an `ObservableError` with the message `"Operation timed out after {ms}ms"` is emitted.
+
+<ParamField path="ms" type="number" required>
+  Maximum time in milliseconds to wait for a promise-like value to resolve.
+  Non-promise values are forwarded immediately without starting a timer.
+</ParamField>
+
+```typescript
+import { pipe, map, timeout, catchErrors, from } from "@okikio/observables";
+
+// Enforce a 5-second deadline on each API call
+pipe(
+  requestIds,
+  map((id) => fetch(`/api/data/${id}`).then((r) => r.json())),
+  timeout(5000),
+  catchErrors({ error: "timeout", data: null }),
+).subscribe(console.log);
+```
+
+<Note>
+  `timeout` races each promise individually. If you want to apply a single
+  deadline to the whole stream, combine `timeout` with `take(1)` on a timer
+  Observable, or use `raceWith`.
+</Note>
+
+```typescript
+// Each item in the stream gets its own 3-second budget
+pipe(
+  tasks,
+  map((task) => runTask(task)),
+  timeout(3000),
+  tapError((err) => logger.warn("Task timed out", err)),
+  ignoreErrors(),
+).subscribe(processResult);
+```

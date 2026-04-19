@@ -1,0 +1,196 @@
+---
+title: "What is an Observable? Push-based async streams"
+description: "Observables model async data as a continuous stream of values — like a multi-value Promise that keeps delivering until you tell it to stop."
+keywords: ["observable", "push-based", "async stream", "TC39", "cold observable", "Observable.of", "Observable.from"]
+---
+
+An Observable is a push-based abstraction for values that arrive over time. Where a Promise resolves once and hands you a single result, an Observable can emit many values — mouse clicks, chat messages, sensor readings, search results — and keeps doing so until the stream ends or you cancel your subscription. The work only starts when you subscribe, and cleanup runs automatically when the subscription closes.
+
+## The push model
+
+Streams come in two flavors: **pull** (you ask for the next value) and **push** (the source sends values to you). Observables are push-based. The source controls the pace; you react to what arrives.
+
+```text
+async source  ->  Observable  ->  operator pipeline  ->  consumer
+
+clicks        ->               ->  filter()           ->  subscribe(...)
+search text   ->               ->  debounce()         ->  forEach(...)
+websocket     ->               ->  map()              ->  for await ... of
+```
+
+The source produces values over time. Operators reshape or coordinate them. The consumer decides how to react. All three concerns stay separate, which makes the code easier to test and extend.
+
+<Info>
+  This mental model maps directly to `Array.map()` and `Array.filter()` — except values arrive over time instead of all at once.
+</Info>
+
+## Observables vs. Promises
+
+| | Promise | Observable |
+|---|---|---|
+| Values | One | Zero, one, or many |
+| Timing | Eventually | Over time |
+| Cancellation | Not built in | `unsubscribe()` / `using` |
+| Operators | `.then()`, `.catch()` | `pipe(map, filter, ...)` |
+| Start | Eagerly, on creation | Lazily, on `subscribe()` |
+
+A Promise is ideal when you need one future result: a single HTTP response, a file read, a resolved permission prompt. An Observable is ideal when you need a sequence of results: live search, a WebSocket feed, a timer, or a series of user interactions.
+
+## The subscription lifecycle
+
+```text
+subscribe() called
+       |
+       v
+subscriber function runs  ->  observer.next(value) ...
+       |                              |
+       |                       observer.error(err)   [subscription closes]
+       |                              |
+       |                       observer.complete()   [subscription closes]
+       |
+  unsubscribe() called             [subscription closes]
+       |
+       v
+  cleanup function runs (exactly once)
+```
+
+Cleanup runs once — whether the stream completes, errors, or is cancelled. Resources like timers and event listeners are released predictably.
+
+## Creating Observables
+
+The `Observable` constructor takes a subscriber function. That function receives an observer it can push values to, and returns optional cleanup logic.
+
+```typescript
+import { Observable } from "@okikio/observables";
+
+// DOM events
+const clicks = new Observable<MouseEvent>((observer) => {
+  const handler = (e: MouseEvent) => observer.next(e);
+  button.addEventListener("click", handler);
+  return () => button.removeEventListener("click", handler);
+});
+
+// HTTP polling every 5 seconds
+const poll = new Observable<Response>((observer) => {
+  const id = setInterval(async () => {
+    try {
+      observer.next(await fetch("/api/data"));
+    } catch (e) {
+      observer.error(e);
+    }
+  }, 5000);
+  return () => clearInterval(id);
+});
+
+// WebSocket with graceful close
+const live = new Observable<string>((observer) => {
+  const ws = new WebSocket("wss://example.com/stream");
+  ws.onmessage = (e) => observer.next(e.data);
+  ws.onerror   = (e) => observer.error(e);
+  ws.onclose   = () => observer.complete();
+  return () => ws.close();
+});
+```
+
+<Tip>
+  The subscriber function body only runs when `subscribe()` is called. Creating an Observable is free — no work starts until you subscribe.
+</Tip>
+
+## Factory methods
+
+### `Observable.of()`
+
+Emits a fixed list of values synchronously, then completes. Useful for constants, test data, and simple pipelines.
+
+```typescript
+import { Observable, pipe, filter, map } from "@okikio/observables";
+
+Observable.of(1, 2, 3, 4).subscribe({
+  next: (n) => console.log(n),   // 1, 2, 3, 4
+  complete: () => console.log("done"),
+});
+
+// Use directly in a pipeline
+const evenTens = pipe(
+  Observable.of(1, 2, 3, 4),
+  filter((n) => n % 2 === 0),
+  map((n) => n * 10),
+);
+
+evenTens.subscribe(console.log);
+// 20
+// 40
+```
+
+### `Observable.from()`
+
+Converts an existing async or sync value into an Observable. Handles arrays, iterables, async iterables, Promises, and any object that implements `Symbol.observable`.
+
+```typescript
+import { Observable } from "@okikio/observables";
+
+// From an array — emits each item, then completes
+Observable.from([1, 2, 3]).subscribe({
+  next: (n) => console.log(n), // 1, 2, 3
+});
+
+// From a Promise — emits the resolved value, then completes
+Observable.from(fetch("/api/user")).subscribe({
+  next: (res) => console.log(res.status),
+  error: (err) => console.error(err),
+});
+
+// From an async generator — emits values as they arrive
+async function* paginate(url: string) {
+  let cursor: string | null = null;
+  do {
+    const res = await fetch(`${url}?cursor=${cursor ?? ""}`);
+    const data = await res.json();
+    yield* data.items;
+    cursor = data.nextCursor;
+  } while (cursor);
+}
+
+Observable.from(paginate("/api/items")).subscribe({
+  next: (item) => console.log(item),
+  complete: () => console.log("all pages loaded"),
+});
+```
+
+<Note>
+  `Observable.from()` does not always return the input unchanged when that input already looks Observable-like. This keeps behavior consistent across different Observable libraries.
+</Note>
+
+## Cold vs. shared Observables
+
+By default, each `subscribe()` call starts **fresh work** for that subscriber. If you subscribe twice to a fetch-based Observable, you get two separate fetches. This is called a **cold** Observable.
+
+```typescript
+const request = new Observable<Response>((observer) => {
+  // Runs separately for each subscriber
+  fetch("/api/data")
+    .then((res) => { observer.next(res); observer.complete(); })
+    .catch((err) => observer.error(err));
+});
+
+request.subscribe({ next: (r) => console.log("A:", r.status) });
+request.subscribe({ next: (r) => console.log("B:", r.status) });
+// Two separate HTTP requests are made
+```
+
+If you need multiple subscribers to share a single source — one WebSocket connection, one timer, one computation — you coordinate that at the source level, typically by wrapping the Observable in an `EventBus` or using a shared setup pattern.
+
+<CardGroup cols={2}>
+  <Card title="Subscriptions and lifecycle" icon="rotate" href="/concepts/subscriptions">
+    Learn about observer callbacks, the subscription object, and AbortSignal integration.
+  </Card>
+  <Card title="Operators: transforming data streams" icon="sliders" href="/concepts/operators">
+    See how pipe() and built-in operators reshape values as they flow through the pipeline.
+  </Card>
+  <Card title="Error handling" icon="triangle-exclamation" href="/concepts/error-handling">
+    Understand the four error modes and how ObservableError flows through pipelines.
+  </Card>
+  <Card title="Async iteration" icon="arrow-right-arrow-left" href="/guides/async-iteration">
+    Use for-await-of and pull() to consume Observables at the consumer's pace.
+  </Card>
+</CardGroup>

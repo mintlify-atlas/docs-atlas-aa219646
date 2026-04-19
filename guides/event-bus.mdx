@@ -1,0 +1,236 @@
+---
+title: "Broadcasting events with EventBus and dispatchers"
+description: "Guide to pub/sub patterns using EventBus and createEventDispatcher for typed named events, fan-out to multiple subscribers, and late-subscriber replay."
+---
+
+Observables are cold by default—each `subscribe()` call starts its own independent execution of the source. That is exactly what you want when each subscriber should do its own work, like making its own fetch request. But many real application events are inherently shared: a user logs in, a WebSocket message arrives, a background job finishes. For these situations, `EventBus` and `createEventDispatcher` give you a lightweight, type-safe pub/sub layer that fans one emission out to every current listener.
+
+## EventBus basics
+
+`EventBus<T>` is an Observable subclass. It adds `emit()` to push a value to all active subscribers and `close()` to terminate every subscription at once.
+
+```typescript
+import { EventBus } from "@okikio/observables";
+
+const bus = new EventBus<string>();
+
+// Subscribe to incoming messages
+const subscription = bus.subscribe((message) => console.log("Received:", message));
+
+bus.emit("Hello world!");
+// Received: Hello world!
+
+bus.close(); // terminates all active subscriptions
+```
+
+The `events` property exposes the same bus as a read-only `Observable`. Pass `bus.events` to code that should only listen, and keep `bus` itself private to the code that should emit.
+
+```typescript
+// Emitter owns the bus
+const bus = new EventBus<number>();
+
+// Listener only gets Observable-shaped access
+function watchBus(events: Observable<number>) {
+  events.subscribe((n) => console.log("Count:", n));
+}
+
+watchBus(bus.events);
+bus.emit(1);
+bus.emit(2);
+```
+
+## One-to-many fan-out
+
+Every active subscriber receives each emitted value. Subscriptions are independent—one slow or throwing subscriber does not block others.
+
+```typescript
+const bus = new EventBus<string>();
+
+bus.subscribe((msg) => console.log("A:", msg));
+bus.subscribe((msg) => console.log("B:", msg));
+bus.subscribe((msg) => console.log("C:", msg));
+
+bus.emit("hello");
+// A: hello
+// B: hello
+// C: hello
+```
+
+## Typed events with createEventDispatcher
+
+When the event names themselves are part of the contract—and you want the compiler to enforce that `emit("userLogin", ...)` always carries the right payload shape—use `createEventDispatcher<AppEvents>()`.
+
+```typescript
+import { createEventDispatcher } from "@okikio/observables";
+
+interface AppEvents {
+  userLogin: { userId: string; role: "admin" | "user" };
+  cartUpdate: { itemCount: number; total: number };
+  notification: { text: string; level: "info" | "error" | "warning" };
+}
+
+const events = createEventDispatcher<AppEvents>();
+
+// Listen to a specific event by name — fully typed payload
+events.on("notification", (payload) => {
+  console.log(`[${payload.level}] ${payload.text}`);
+});
+
+events.on("userLogin", (payload) => {
+  console.log("User logged in:", payload.userId, "as", payload.role);
+});
+
+// Emit — TypeScript enforces the payload shape for each event name
+events.emit("userLogin", { userId: "u_123", role: "admin" });
+events.emit("notification", { text: "Profile saved", level: "info" });
+
+// TypeScript error: cartUpdate requires itemCount and total
+// events.emit("cartUpdate", { itemCount: 3 });
+```
+
+The `events.events` property exposes all named events as a single Observable of `{ type, payload }` objects, which you can pipe through operators to build event-specific pipelines.
+
+```typescript
+import { filter, map, pipe } from "@okikio/observables";
+
+// Build a pipeline from the raw event bus
+const errorNotifications = pipe(
+  events.events,
+  filter((e) => e.type === "notification"),
+  map((e) => e.payload as AppEvents["notification"]),
+  filter((p) => p.level === "error"),
+);
+
+errorNotifications.subscribe((p) => sendToSentry(p.text));
+```
+
+## Waiting for a single event
+
+`waitForEvent()` resolves with the payload of the first matching event and then unsubscribes automatically. It is the Promise-based equivalent of `on()` for one-shot use cases like "wait until the user confirms".
+
+```typescript
+import { createEventDispatcher, waitForEvent } from "@okikio/observables";
+
+interface ModalEvents {
+  confirm: { id: string };
+  cancel: void;
+}
+
+const modal = createEventDispatcher<ModalEvents>();
+
+async function handleDelete(itemId: string) {
+  showConfirmationModal(itemId);
+
+  const result = await waitForEvent(modal, "confirm");
+
+  if (result) {
+    await deleteItem(result.id);
+  }
+}
+```
+
+Pass an `AbortSignal` to cancel the wait if the user navigates away:
+
+```typescript
+const controller = new AbortController();
+
+const payload = await waitForEvent(modal, "confirm", {
+  signal: controller.signal,
+  throwOnClose: true, // reject if the bus closes before the event fires
+});
+```
+
+## Buffering values for late subscribers with withReplay
+
+Cold Observables replay from the beginning for each subscriber. `EventBus` does not—a subscriber that joins after `emit()` has been called misses those values. `withReplay()` wraps any Observable (including a bus) and buffers the last `count` values so late subscribers receive them immediately on subscribe.
+
+<Tabs>
+  <Tab title="Eager mode">
+    Connects to the source immediately and buffers values even before any subscriber arrives. Use this for system events you never want to miss.
+
+    ```typescript
+    import { EventBus, withReplay } from "@okikio/observables";
+
+    const rawBus = new EventBus<string>();
+
+    // Always recording, even before anyone subscribes
+    const replayingBus = withReplay(rawBus, { count: 10, mode: "eager" });
+
+    rawBus.emit("startup"); // buffered immediately
+
+    // Late subscriber still receives "startup"
+    setTimeout(() => {
+      replayingBus.subscribe((msg) => console.log("Late subscriber:", msg));
+      // Late subscriber: startup
+    }, 500);
+    ```
+  </Tab>
+  <Tab title="Lazy mode">
+    Connects to the source only when the first subscriber arrives and disconnects when the last one leaves. Use this for expensive sources that should not run without a consumer.
+
+    ```typescript
+    import { EventBus, withReplay } from "@okikio/observables";
+
+    const rawBus = new EventBus<number>();
+
+    // Only connects to rawBus once someone subscribes
+    const shared = withReplay(rawBus, { count: 5, mode: "lazy" });
+
+    const sub1 = shared.subscribe((n) => console.log("Sub 1:", n));
+    rawBus.emit(1); // both subscribers will see this
+    rawBus.emit(2);
+
+    // Late subscriber immediately receives [1, 2] from the buffer
+    const sub2 = shared.subscribe((n) => console.log("Sub 2:", n));
+    // Sub 2: 1
+    // Sub 2: 2
+    ```
+  </Tab>
+</Tabs>
+
+<Note>
+  Infinite buffers are capped at 1000 items to avoid memory issues. Always set
+  a reasonable `count` for production use, especially on long-running streams.
+</Note>
+
+## EventBus vs. Observable: when to use which
+
+<CardGroup cols={2}>
+  <Card title="Use Observable when" icon="arrow-right">
+    - Each subscriber should start its own independent work (API calls, file reads)
+    - You are transforming data one-to-one through a pipeline
+    - The source naturally completes (a single fetch, an array)
+    - You want to compose with `pipe()` and operators
+  </Card>
+  <Card title="Use EventBus when" icon="broadcast">
+    - One event should fan out to many listeners simultaneously
+    - You need cross-component or cross-module communication
+    - The source is a long-running shared channel (WebSocket, global notifications)
+    - You want named, typed events via `createEventDispatcher`
+  </Card>
+</CardGroup>
+
+## Disposal with using and Symbol.dispose
+
+Both `EventBus` and the dispatcher returned by `createEventDispatcher` implement `Symbol.dispose` and `Symbol.asyncDispose`, so they work cleanly with `using` blocks.
+
+```typescript
+// Synchronous block — bus is closed when the block exits
+{
+  using bus = new EventBus<string>();
+  bus.emit("message");
+} // bus.close() called automatically here
+
+// Async block — awaits any async cleanup
+async function runSession() {
+  await using events = createEventDispatcher<AppEvents>();
+  events.emit("userLogin", { userId: "u_456", role: "user" });
+  await doWork();
+} // events.close() awaited automatically on exit
+
+// Individual subscriptions also support using
+{
+  using subscription = bus.events.subscribe(handler);
+  // ...
+} // subscription.unsubscribe() called automatically
+```

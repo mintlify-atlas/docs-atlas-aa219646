@@ -1,0 +1,284 @@
+---
+title: "Error handling: four modes for every situation"
+description: "Choose between pass-through, ignore, throw, and manual error modes to decide exactly how failures travel through your Observable pipeline."
+keywords: ["error handling", "ObservableError", "pass-through", "ignore", "throw", "manual", "catchErrors", "ignoreErrors", "mapErrors", "tapError"]
+---
+
+Most reactive libraries give you one error-handling strategy: the stream stops on the first failure. `@okikio/observables` gives you four modes, chosen per operator. That lets one pipeline be fault-tolerant for noisy network calls while being strict about data format validation — without mixing your error-handling logic into your data-transformation logic.
+
+## The core idea: errors as values
+
+In pass-through mode (the default for all built-in operators), a thrown error does not terminate the stream. Instead it is wrapped in an `ObservableError` and continues flowing as a value in the same channel as your data.
+
+```text
+source value  ->  operator throws  ->  ObservableError  ->  recovery operator
+source value  ->  operator ok      ->  transformed value ->  next operator
+```
+
+This means a pipeline of `map()` and `filter()` operators can process thousands of items, accumulate failures for a few bad ones, and hand them all to a single `catchErrors()` or `ignoreErrors()` at the end — without any try/catch in the middle.
+
+## The `ObservableError` class
+
+`ObservableError` extends `AggregateError` and carries the context you need to handle or debug a failure:
+
+```typescript
+import { ObservableError } from "@okikio/observables";
+
+const err = ObservableError.from(
+  new Error("Not Found"),
+  "fetchUser",  // operator label
+  userId,       // the value that caused the failure
+);
+
+console.log(err.operator); // "fetchUser"
+console.log(err.value);    // userId
+console.log(err.errors);   // [Error: Not Found]
+console.log(err.message);  // "Not Found"
+console.log(String(err));
+// ObservableError: Not Found
+//   in operator: fetchUser
+//   processing value: 42
+//   with errors:
+//     1) Error: Not Found
+```
+
+### Type guards
+
+```typescript
+import { isObservableError, assertObservableError } from "@okikio/observables";
+
+// Narrow the type with a boolean check
+if (isObservableError(value)) {
+  console.error(value.operator, value.message);
+} else {
+  processData(value); // TypeScript knows value is T here
+}
+
+// Throw if the value is an error (assertion function)
+assertObservableError(result);
+console.log(result.toUpperCase()); // TypeScript knows result is string here
+```
+
+## The four error modes
+
+### `pass-through` (default)
+
+Errors become `ObservableError` values in the stream. Data operators skip errors and process only clean values. Error operators decide what to do next.
+
+**Use when:** You want partial failure tolerance — some items fail, the rest succeed, and you handle failures at the end.
+
+```typescript
+import { pipe, map, catchErrors, Observable } from "@okikio/observables";
+
+const userNames = pipe(
+  Observable.from(userIds),
+  map((id) => fetchUserSync(id)), // throws for some IDs
+  catchErrors("[deleted user]"),  // replace failures with a placeholder
+);
+
+userNames.subscribe({ next: console.log });
+// "Alice"
+// "[deleted user]"
+// "Bob"
+```
+
+### `ignore`
+
+Errors are dropped silently. Only successful values reach the next stage.
+
+**Use when:** Failures are expected noise and you only care about the items that succeed.
+
+```typescript
+import { pipe, ignoreErrors, map, Observable } from "@okikio/observables";
+
+const validRecords = pipe(
+  rawDataStream,
+  map((row) => parseRow(row)),  // throws for malformed rows
+  ignoreErrors(),               // drop the bad rows silently
+);
+```
+
+### `throw`
+
+The first error terminates the entire stream immediately.
+
+**Use when:** A single failure means the whole operation is invalid — for example, strict schema validation or a required dependency that must succeed.
+
+```typescript
+import { pipe, throwErrors, map, Observable } from "@okikio/observables";
+
+const strictPipeline = pipe(
+  configStream,
+  map((cfg) => validateConfig(cfg)), // throws if config is invalid
+  throwErrors(),                     // one bad config kills the stream
+);
+```
+
+### `manual`
+
+No automatic error handling. Your `transform` function receives every value, including errors, and must deal with them explicitly. Uncaught exceptions bubble up and terminate the stream.
+
+**Use when:** You are building a custom operator that needs full control — for example, routing errors to one output channel and successes to another.
+
+```typescript
+import { createOperator, isObservableError } from "@okikio/observables";
+
+const splitErrors = createOperator({
+  name: "splitErrors",
+  errorMode: "manual",
+  transform(chunk, controller) {
+    if (isObservableError(chunk)) {
+      // Route errors to a side channel, your application's log, etc.
+      errorLog.push(chunk);
+    } else {
+      controller.enqueue(chunk);
+    }
+  },
+});
+```
+
+## Performance comparison
+
+| Mode | Performance | Best for |
+|---|---|---|
+| `manual` | Fastest | Hot paths, custom routing logic |
+| `ignore` | Very fast | Filtering out noisy or invalid data |
+| `pass-through` | Fast | Error recovery, debugging, partial success |
+| `throw` | Good | Fail-fast validation |
+
+`manual` is fastest because there are no automatic checks on each chunk. `pass-through` adds one `instanceof` check per chunk — negligible in most cases, but measurable in very high-throughput pipelines.
+
+## Error recovery operators
+
+These operators work specifically with `ObservableError` values flowing in the stream.
+
+### `catchErrors(fallback)`
+
+Replace each error with a fixed fallback value. The stream continues.
+
+```typescript
+import { pipe, map, catchErrors, Observable } from "@okikio/observables";
+
+const prices = pipe(
+  Observable.from(productIds),
+  map((id) => getPrice(id)),   // might throw
+  catchErrors(0),              // treat failed lookups as free
+);
+```
+
+### `ignoreErrors()`
+
+Drop errors from the stream entirely. Only successful values continue.
+
+```typescript
+import { pipe, ignoreErrors } from "@okikio/observables";
+
+const clean = pipe(noisyStream, ignoreErrors());
+```
+
+### `mapErrors(fn)`
+
+Transform each error into a new value using a callback. Good for converting errors to structured status objects.
+
+```typescript
+import { pipe, mapErrors } from "@okikio/observables";
+
+const results = pipe(
+  apiStream,
+  mapErrors((err) => ({
+    status: "error",
+    message: err.message,
+    operator: err.operator,
+  })),
+);
+```
+
+### `tapError(fn)`
+
+Observe errors for logging or metrics without removing them from the stream.
+
+```typescript
+import { pipe, tapError, catchErrors } from "@okikio/observables";
+
+const monitored = pipe(
+  apiStream,
+  tapError((err) => {
+    analytics.track("stream_error", {
+      operator: err.operator,
+      value: err.value,
+    });
+  }),
+  catchErrors(null), // still handle the errors after logging
+);
+```
+
+### `throwErrors()`
+
+Convert the first `ObservableError` value back into a thrown exception, terminating the stream. Useful when you want pass-through behavior in intermediate stages but fail-fast at the end.
+
+```typescript
+import { pipe, map, throwErrors } from "@okikio/observables";
+
+const strict = pipe(
+  dataStream,
+  map((x) => transform(x)),  // pass-through: errors become ObservableError values
+  throwErrors(),              // now throw on the first one
+);
+```
+
+### `summarizeErrors()`
+
+Consume the whole stream and emit a single summary when it completes.
+
+```typescript
+import { pipe, map, summarizeErrors } from "@okikio/observables";
+
+const report = pipe(
+  Observable.from(records),
+  map((r) => processRecord(r)),
+  summarizeErrors(),
+);
+
+report.subscribe({
+  next: ({ successCount, errorCount, successRate }) => {
+    console.log(`${successCount} ok, ${errorCount} failed (${(successRate * 100).toFixed(1)}%)`);
+  },
+});
+```
+
+## Error flow in subscribe()
+
+Errors that escape the pipeline — from `throwErrors()`, from a `manual`-mode operator, or from the subscriber function itself — are delivered to the observer's `error()` callback. If no `error()` callback is provided, they are reported to the host environment via `queueMicrotask` (the same mechanism as unhandled Promise rejections).
+
+```typescript
+observable.subscribe({
+  next(value) { console.log(value); },
+  error(err) {
+    // err may be an ObservableError or any other thrown value
+    if (err instanceof ObservableError) {
+      console.error("Pipeline error:", err.operator, err.message);
+    } else {
+      console.error("Unexpected error:", err);
+    }
+  },
+});
+```
+
+<Warning>
+  If you do not provide an `error` callback and the stream fails, the error is reported as an unhandled exception. Always add an `error` handler for production code that connects to external sources like WebSockets or HTTP endpoints.
+</Warning>
+
+<CardGroup cols={2}>
+  <Card title="Operators overview" icon="sliders" href="/concepts/operators">
+    See all built-in operators and how the pass-through model applies to data transforms.
+  </Card>
+  <Card title="Custom operators" icon="wrench" href="/guides/custom-operators">
+    Build your own operators with createOperator, choosing the right error mode.
+  </Card>
+  <Card title="What is an Observable?" icon="eye" href="/concepts/observables">
+    Start with the fundamentals: push model, factory methods, and the subscription lifecycle.
+  </Card>
+  <Card title="Subscriptions" icon="rotate" href="/concepts/subscriptions">
+    Understand the observer callbacks and how errors flow to the error() handler.
+  </Card>
+</CardGroup>

@@ -1,0 +1,297 @@
+---
+title: "Subscription and Observer types reference"
+description: "Reference for Subscription, Observer, and SubscriptionObserver types used when subscribing to Observables, including disposal and error propagation."
+---
+
+Every call to `observable.subscribe()` produces a `Subscription` and internally creates a `SubscriptionObserver` that guards the observer callbacks. Understanding these three interconnected types — `Subscription`, `Observer<T>`, and `SubscriptionObserver<T>` — is the key to writing correct cleanup logic, handling errors reliably, and integrating Observables with TC39 `using` / `await using` blocks.
+
+---
+
+## `Subscription`
+
+A `Subscription` is the object returned by `observable.subscribe(…)`. It is a handle you use to cancel a running subscription. The object is intentionally minimal — it gives you one way to check if the subscription is still active and several equivalent ways to shut it down.
+
+```typescript
+interface Subscription extends Disposable, AsyncDisposable {
+  readonly closed: boolean;
+  unsubscribe(): void;
+  [Symbol.dispose](): void;
+  [Symbol.asyncDispose](): Promise<void>;
+  readonly [Symbol.toStringTag]: "Subscription";
+}
+```
+
+### Properties and methods
+
+<ResponseField name="closed" type="boolean" required>
+  `true` once the subscription has been cancelled, the source has called `observer.error()`, or the source has called `observer.complete()`. A closed subscription never delivers further values. The flag is set **before** the teardown function runs, so you can rely on it inside cleanup callbacks.
+</ResponseField>
+
+<ResponseField name="unsubscribe()" type="void">
+  Cancels the subscription. Safe to call any number of times — only the first call has any effect (idempotent). Synchronously marks the subscription as closed, removes any `AbortSignal` listener that was attached at subscribe time, and runs the subscriber's teardown function exactly once.
+</ResponseField>
+
+<ResponseField name="[Symbol.dispose]()" type="void">
+  Alias for `unsubscribe()`. Enables subscriptions to participate in TC39 `using` blocks for automatic cleanup at scope exit.
+</ResponseField>
+
+<ResponseField name="[Symbol.asyncDispose]()" type="Promise<void>">
+  Returns `Promise.resolve(this.unsubscribe())`. Enables subscriptions to participate in `await using` blocks in async functions. The returned Promise resolves after teardown completes.
+</ResponseField>
+
+### Usage examples
+
+<CodeGroup>
+
+```typescript Manual cancellation
+const sub = observable.subscribe((value) => console.log(value));
+
+// Check whether still active
+console.log(sub.closed); // false
+
+// Cancel later
+sub.unsubscribe();
+console.log(sub.closed); // true
+```
+
+```typescript using block (synchronous)
+function processStream() {
+  using sub = observable.subscribe((value) => handle(value));
+  // sub.unsubscribe() runs automatically when this function returns,
+  // even if an exception is thrown
+}
+```
+
+```typescript await using block (async)
+async function streamWithCleanup() {
+  await using sub = observable.subscribe({
+    next: (v) => buffer.push(v),
+    error: (err) => log.error(err),
+  });
+
+  await someAsyncWork();
+  // unsubscribe is awaited automatically on function exit
+}
+```
+
+```typescript AbortSignal integration
+const controller = new AbortController();
+
+observable.subscribe(
+  { next: (v) => process(v) },
+  { signal: controller.signal },
+);
+
+// Cancel from any context that has the controller
+controller.abort();
+```
+
+</CodeGroup>
+
+---
+
+## `Observer<T>`
+
+`Observer<T>` is the object you pass to `subscribe()`. All four methods are optional — omitted methods are silently skipped when the corresponding notification arrives.
+
+```typescript
+interface Observer<T> {
+  start?(subscription: Subscription): void;
+  next?(value: T): void;
+  error?(err: unknown): void;
+  complete?(): void;
+}
+```
+
+<ResponseField name="start" type="(subscription: Subscription) => void">
+  Called **immediately after the `Subscription` object is created**, before the subscriber function runs and before any values are emitted. The `Subscription` argument is already populated in the state map, so you can inspect `subscription.closed` or call `subscription.unsubscribe()` to prevent the subscriber body from executing at all. This method is **not** where you register teardown logic — teardown belongs in the return value of the subscriber function.
+
+  If `start` throws, the error is reported to the host environment via `queueMicrotask` and the subscription is closed, but the error does not propagate to the returned `Subscription` object.
+</ResponseField>
+
+<ResponseField name="next" type="(value: T) => void">
+  Called for each value emitted by the source. Never called after `error` or `complete`, and never called after `unsubscribe()`. If `next` throws and the observer provides an `error` handler, the exception is forwarded there. If there is no `error` handler, the exception surfaces through `queueMicrotask` (equivalent to an unhandled Promise rejection).
+</ResponseField>
+
+<ResponseField name="error" type="(err: unknown) => void">
+  Called when the source emits an error. Terminal — no further notifications will follow. Think of providing `error` as the moral equivalent of adding a `.catch()` to a Promise: once you handle errors here, the host no longer warns about unhandled rejections from `next()` callbacks either. If `error` itself throws, the inner exception is reported via `queueMicrotask`.
+</ResponseField>
+
+<ResponseField name="complete" type="() => void">
+  Called once when the source signals successful completion. Terminal — no further notifications will follow. If `complete` throws and an `error` handler is present, the exception is forwarded there. Otherwise it surfaces through `queueMicrotask`.
+</ResponseField>
+
+### Observer examples
+
+<CodeGroup>
+
+```typescript Full observer
+observable.subscribe({
+  start(sub) {
+    console.log("Subscription created, closed =", sub.closed);
+    // cancel before anything runs:
+    // sub.unsubscribe();
+  },
+  next(value) {
+    console.log("Value:", value);
+  },
+  error(err) {
+    console.error("Error:", err);
+  },
+  complete() {
+    console.log("Done");
+  },
+});
+```
+
+```typescript next-only (errors surface to host)
+// Without an error handler, source errors become unhandled microtask rejections
+Observable.of(1, 2, 3).subscribe({
+  next: (v) => console.log(v),
+});
+```
+
+```typescript Error stops further next() calls
+const source = new Observable<number>((obs) => {
+  obs.next(1);
+  obs.next(2);
+  obs.error(new Error("stopped"));
+  obs.next(3); // never delivered — subscription is closed
+});
+
+source.subscribe({
+  next: (v) => console.log(v),   // prints 1, then 2
+  error: (err) => console.error(err), // prints Error: stopped
+});
+```
+
+</CodeGroup>
+
+---
+
+## `SubscriptionObserver<T>`
+
+`SubscriptionObserver<T>` is the object your **subscriber function** receives — the `obs` in `new Observable((obs) => { … })`. It wraps the consumer-provided `Observer` and enforces the Observable contract: delivery stops after `error` or `complete`, and errors from `next` callbacks are routed correctly.
+
+```typescript
+class SubscriptionObserver<T> {
+  readonly closed: boolean;
+  next(value: T): void;
+  error(err: unknown): void;
+  complete(): void;
+}
+```
+
+You should never need to construct a `SubscriptionObserver` directly — the `Observable` constructor handles that when `subscribe()` is called.
+
+<ResponseField name="closed" type="boolean">
+  `true` if the underlying subscription has been cancelled or terminated. Check this in long-running loops or async producers to avoid work that will be silently dropped.
+</ResponseField>
+
+<ResponseField name="next(value)" type="void">
+  Delivers a value to the consumer. Silently no-ops if the subscription is already closed. If the consumer's `next` callback throws, the exception is forwarded to the consumer's `error` handler (if present) or surfaced via `queueMicrotask`.
+</ResponseField>
+
+<ResponseField name="error(err)" type="void">
+  Signals an error. Marks the subscription as closed, delivers `err` to the consumer's `error` handler (or surfaces via `queueMicrotask` if none exists), and then runs the teardown function. Terminal — calling `next` or `complete` after `error` is a no-op.
+</ResponseField>
+
+<ResponseField name="complete()" type="void">
+  Signals successful completion. Marks the subscription as closed, invokes the consumer's `complete` callback (errors from it go to `error` if present, or `queueMicrotask`), and runs the teardown. Terminal.
+</ResponseField>
+
+### Subscriber function examples
+
+<CodeGroup>
+
+```typescript Checking closed in a loop
+const counting = new Observable<number>((observer) => {
+  let i = 0;
+  const id = setInterval(() => {
+    // Guard against delivering after unsubscribe
+    if (observer.closed) return;
+    observer.next(i++);
+  }, 100);
+  return () => clearInterval(id);
+});
+```
+
+```typescript Async producer with closed check
+const paginated = new Observable<Item>((observer) => {
+  let cursor: string | null = null;
+
+  (async () => {
+    try {
+      do {
+        if (observer.closed) return;
+        const { items, next } = await fetchPage(cursor);
+        for (const item of items) {
+          if (observer.closed) return;
+          observer.next(item);
+        }
+        cursor = next;
+      } while (cursor);
+
+      observer.complete();
+    } catch (err) {
+      observer.error(err);
+    }
+  })();
+
+  // No synchronous teardown needed — closed checks handle early exit
+});
+```
+
+```typescript Synchronous error before return
+// error() called before the subscriber returns — teardown still runs
+const source = new Observable<number>((observer) => {
+  observer.next(1);
+  observer.error(new Error("early failure")); // subscription is now closed
+  observer.next(2); // silently ignored
+
+  return () => {
+    // This still runs — the library defers actual cleanup to a microtask
+    // when error/complete fires synchronously, giving the subscriber time
+    // to return its teardown before it is called.
+    console.log("cleaned up");
+  };
+});
+```
+
+</CodeGroup>
+
+---
+
+## Error propagation policy
+
+The error-propagation rules in `SubscriptionObserver` mirror the Promise `.catch()` mental model:
+
+- If the **observer provides `error()`**, that handler is the stream's catch block. Any exception thrown inside `next()` or `complete()` is routed to `error()` exactly once. If `error()` itself throws, the inner exception goes to `queueMicrotask` (host-reported, like an unhandled rejection inside `.catch()`).
+
+- If the **observer does not provide `error()`**, any exception from `next()` or from the source calling `observer.error()` surfaces via `queueMicrotask`, appearing in the host environment as an unhandled async error.
+
+<Note>
+  This behaviour diverges slightly from the TC39 stage-1 proposal, which invokes `HostReportErrors` if the error handler itself throws. This implementation suppresses that extra surface, treating it as a normal unhandled microtask rejection instead.
+</Note>
+
+```typescript lines
+// With error handler — exceptions from next() go to error()
+source.subscribe({
+  next(value) {
+    if (value < 0) throw new RangeError("negative value");
+    process(value);
+  },
+  error(err) {
+    // Receives both source errors and exceptions thrown in next()
+    console.error("Caught:", err);
+  },
+});
+
+// Without error handler — exceptions from next() become unhandled rejections
+source.subscribe({
+  next(value) {
+    if (value < 0) throw new RangeError("negative value"); // unhandled microtask error
+    process(value);
+  },
+});
+```

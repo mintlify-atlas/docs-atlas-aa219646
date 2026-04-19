@@ -1,0 +1,220 @@
+---
+title: "Subscriptions and lifecycle management"
+description: "A subscription connects you to an Observable's output. Learn how observer callbacks, cancellation, and AbortSignal integration keep resources tidy."
+keywords: ["subscription", "observer", "unsubscribe", "AbortSignal", "lifecycle", "next", "error", "complete", "start"]
+---
+
+When you call `subscribe()` on an Observable, you get back a `Subscription` object that represents your active connection to the stream. That object is your handle for cancellation, your signal for knowing whether the stream is still open, and your guarantee that cleanup will run exactly once — regardless of whether the stream completes normally, errors, or is cancelled early.
+
+## The observer interface
+
+An observer describes how your code reacts to events from the stream. It is a plain object with up to four optional callback properties:
+
+| Callback | When it fires | Notes |
+|---|---|---|
+| `start(subscription)` | Before the subscriber body runs | Use to inspect or cancel early |
+| `next(value)` | For each emitted value | The hot path — called frequently |
+| `error(err)` | When the stream fails | Terminal: no more `next` or `complete` after this |
+| `complete()` | When the stream ends normally | Terminal: no more `next` or `error` after this |
+
+<Note>
+  All four callbacks are optional. If you omit `error`, any stream failures are reported to the host environment as unhandled errors (similar to an uncaught Promise rejection).
+</Note>
+
+## Two ways to subscribe
+
+<Tabs>
+  <Tab title="Observer object (recommended)">
+    ```typescript
+    import { Observable } from "@okikio/observables";
+
+    const subscription = observable.subscribe({
+      start(sub) {
+        // Called before the subscriber body runs.
+        // sub is the Subscription — you can inspect or cancel here.
+        console.log("Starting. Closed?", sub.closed); // false
+      },
+      next(value) {
+        console.log("Value:", value);
+      },
+      error(err) {
+        console.error("Stream failed:", err);
+      },
+      complete() {
+        console.log("Stream finished.");
+      },
+    });
+    ```
+  </Tab>
+  <Tab title="Separate functions">
+    ```typescript
+    import { Observable } from "@okikio/observables";
+
+    const subscription = observable.subscribe(
+      (value) => console.log("Value:", value),
+      (err)   => console.error("Error:", err),
+      ()      => console.log("Done"),
+    );
+    ```
+  </Tab>
+</Tabs>
+
+## The subscription object
+
+`subscribe()` returns a `Subscription` synchronously, before the first value arrives.
+
+```typescript
+interface Subscription {
+  /** True once the subscription has closed (error, complete, or unsubscribe). */
+  readonly closed: boolean;
+
+  /** Cancel the subscription and release resources immediately. Safe to call multiple times. */
+  unsubscribe(): void;
+
+  /** Works with the `using` keyword for automatic cleanup at end of scope. */
+  [Symbol.dispose](): void;
+
+  /** Works with `await using` for async cleanup contexts. */
+  [Symbol.asyncDispose](): Promise<void>;
+}
+```
+
+### Checking status
+
+```typescript
+const sub = observable.subscribe({ next: console.log });
+
+console.log(sub.closed); // false — still open
+
+sub.unsubscribe();
+
+console.log(sub.closed); // true — closed
+```
+
+### Manual cancellation
+
+```typescript
+const sub = observable.subscribe({ next: console.log });
+
+// Cancel after 5 seconds
+setTimeout(() => sub.unsubscribe(), 5000);
+```
+
+`unsubscribe()` is idempotent — calling it multiple times is safe and has no side effects after the first call.
+
+## Automatic cleanup with `using`
+
+If you are working in TypeScript 5.2+ or Deno with the `using` keyword, subscriptions clean themselves up when the enclosing block exits — even if it exits because of a thrown error.
+
+```typescript
+function processEvents() {
+  using sub = observable.subscribe({ next: console.log });
+  // ... work happens here ...
+} // sub.unsubscribe() is called automatically when this function returns or throws
+```
+
+For async contexts:
+
+```typescript
+async function processAsync() {
+  await using sub = observable.subscribe({ next: console.log });
+  await doAsyncWork();
+} // cleanup awaited automatically
+```
+
+## AbortSignal integration
+
+You can tie a subscription's lifetime to an `AbortSignal`. When the signal fires, the subscription closes and cleanup runs — no manual `unsubscribe()` needed.
+
+```typescript
+import { Observable } from "@okikio/observables";
+
+const controller = new AbortController();
+
+observable.subscribe(
+  { next: console.log, complete: () => console.log("done") },
+  { signal: controller.signal },
+);
+
+// Later, abort the signal to cancel the subscription
+controller.abort();
+```
+
+If the signal is already aborted when you call `subscribe()`, the subscription opens and immediately closes without running the subscriber body.
+
+<Tip>
+  AbortSignal works well for tying subscription lifetimes to request lifecycles in server-side code, or to component lifetimes in frameworks that expose an `AbortSignal` on unmount.
+</Tip>
+
+## The `start` callback
+
+`observer.start(subscription)` is the only callback that runs before the subscriber body. Its job is to let you inspect or cancel the subscription before any values flow.
+
+```typescript
+observable.subscribe({
+  start(subscription) {
+    // You can cancel immediately if a precondition fails
+    if (someCondition) {
+      subscription.unsubscribe();
+      return;
+    }
+    // Store the subscription for later cancellation
+    this.currentSub = subscription;
+  },
+  next(value) {
+    console.log(value);
+  },
+});
+```
+
+If `start()` throws, the error is reported asynchronously, the subscription is immediately closed, and the subscriber body never runs. If `start()` calls `unsubscribe()`, the subscription is also marked closed before the subscriber body runs.
+
+## Lifecycle in full
+
+```text
+subscribe() called
+      │
+      ├─► observer.start(subscription)   ← runs first, subscription object available
+      │         │
+      │         └─► if subscription.closed: skip subscriber body, return subscription
+      │
+      ├─► subscriber function runs
+      │         │
+      │         ├─► observer.next(value)   ← zero or more times
+      │         │
+      │         ├─► observer.error(err)    ← terminal; subscription closes
+      │         │         └─► cleanup runs
+      │         │
+      │         └─► observer.complete()    ← terminal; subscription closes
+      │                   └─► cleanup runs
+      │
+      └─► subscription.unsubscribe()       ← cancels at any time
+                └─► cleanup runs (exactly once)
+```
+
+## SubscriptionObserver internals
+
+Inside the subscriber body you receive a `SubscriptionObserver` rather than your raw observer. This wrapper enforces the contract:
+
+- `next()` is a no-op if the subscription is already closed — values queued after an error or complete are silently dropped.
+- `error()` marks the subscription closed before calling your callback, so no further values arrive.
+- `complete()` does the same — marks closed, calls your callback, then runs cleanup.
+- If your `next()` callback throws and you provided an `error()` handler, the exception is forwarded to `error()` exactly once.
+- If there is no `error()` handler, thrown exceptions are reported to the host environment via `queueMicrotask`, mirroring how unhandled Promise rejections surface.
+
+This means errors inside your `next` callback behave like `.catch()` on a Promise — if you have a handler, it catches them; if you do not, the host warns.
+
+<CardGroup cols={2}>
+  <Card title="What is an Observable?" icon="eye" href="/concepts/observables">
+    Understand the push model, cold vs. shared Observables, and factory methods.
+  </Card>
+  <Card title="Operators: transforming data streams" icon="sliders" href="/concepts/operators">
+    Learn how pipe() and built-in operators reshape values before they reach your subscriber.
+  </Card>
+  <Card title="Resource management" icon="recycle" href="/guides/resource-management">
+    Patterns for using, AbortSignal, and deterministic teardown in real applications.
+  </Card>
+  <Card title="Error handling" icon="triangle-exclamation" href="/concepts/error-handling">
+    See how errors travel through the pipeline and the four modes for dealing with them.
+  </Card>
+</CardGroup>

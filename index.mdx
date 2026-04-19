@@ -1,97 +1,87 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "@okikio/observables: TC39 Observable library for TypeScript"
+description: "A spec-faithful, ergonomic Observable library with Web Streams backpressure, built-in event primitives, and four error handling modes. Under 4KB."
 ---
 
-## Setting up
+`@okikio/observables` gives you one consistent model for all async data in JavaScript — mouse clicks, API responses, WebSocket messages, timers — using the TC39 Observable proposal as the foundation, with the ergonomics and type safety modern apps demand.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Installation" icon="download" href="/installation">
+    Install via npm, JSR, Deno, or CDN. Works on Node, Bun, Deno, and browsers.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Build your first Observable pipeline in minutes.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Core Concepts" icon="book" href="/concepts/observables">
+    Understand Observables, subscriptions, operators, and error modes.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="API Reference" icon="code" href="/api/observable">
+    Full reference for every export, type signature, and option.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## Why @okikio/observables?
 
-Everything you need to create world-class documentation.
+Async data is everywhere — clicks, fetches, sockets, timers — and each source has its own lifecycle, cleanup rules, and error model. Before Observables, that means callbacks tangled with Promises tangled with `addEventListener` and scattered `try/catch`.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
-  </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
-  </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
-  </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
+`@okikio/observables` unifies those sources under one model: create a source, pass it through a pipeline of operators, consume it with `subscribe`, `forEach`, or `for await...of`. Cleanup happens automatically.
 
-## Need inspiration?
+<CardGroup cols={3}>
+  <Card title="TC39-faithful" icon="check-circle">
+    Follows the TC39 Observable proposal so your code is future-ready when the spec ships natively.
+  </Card>
+  <Card title="Under 4KB" icon="feather">
+    Tree-shakeable exports mean you import only what you use. Most apps ship under 4KB.
+  </Card>
+  <Card title="Web Streams" icon="water">
+    Built on Web Streams internally for native backpressure — fast producers can't silently bloat memory.
+  </Card>
+  <Card title="Four error modes" icon="shield">
+    Choose pass-through, ignore, throw, or manual error handling per operator or pipeline.
+  </Card>
+  <Card title="Built-in events" icon="bell">
+    EventBus and createEventDispatcher for pub/sub and type-safe cross-component events.
+  </Card>
+  <Card title="Auto cleanup" icon="trash">
+    Use `using` blocks, `Symbol.dispose`, or `unsubscribe()` — resources always clean up once.
+  </Card>
+</CardGroup>
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+## Quick look
+
+```typescript
+import { filter, map, Observable, pipe } from "@okikio/observables";
+
+const values = pipe(
+  Observable.of(1, 2, 3, 4),
+  filter((value) => value % 2 === 0),
+  map((value) => value * 10),
+);
+
+values.subscribe((value) => console.log(value));
+// 20
+// 40
+```
+
+## Guides
+
+<CardGroup cols={2}>
+  <Card title="Building pipelines" icon="diagram-project" href="/guides/pipelines">
+    Compose operators into readable, type-safe data pipelines.
+  </Card>
+  <Card title="Event bus" icon="tower-broadcast" href="/guides/event-bus">
+    Broadcast events to multiple subscribers with EventBus and createEventDispatcher.
+  </Card>
+  <Card title="Resource management" icon="recycle" href="/guides/resource-management">
+    Automatic cleanup with using blocks, AbortSignal, and Symbol.dispose.
+  </Card>
+  <Card title="Async iteration" icon="rotate" href="/guides/async-iteration">
+    Consume Observables with for await...of and the pull() API.
+  </Card>
+  <Card title="Custom operators" icon="wrench" href="/guides/custom-operators">
+    Build your own reusable pipeline stages with createOperator.
+  </Card>
+  <Card title="Interop" icon="plug" href="/guides/interop">
+    Bridge Web Streams, RxJS operators, and other Observable implementations.
+  </Card>
+</CardGroup>

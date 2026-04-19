@@ -1,0 +1,250 @@
+---
+title: "createEventDispatcher — typed event system"
+description: "API reference for createEventDispatcher and EventDispatcher for emitting and subscribing to named, fully type-safe events across your application."
+---
+
+`createEventDispatcher<E>()` returns a typed event hub where event names and their payloads are defined upfront in a TypeScript interface. The compiler then enforces the contract at every `emit()` and `on()` call site, catching mismatched names or wrong payload shapes before runtime. Under the hood the dispatcher wraps an `EventBus` and routes named events through a single shared channel, so you also get the full power of Observable pipelines through the `events` property.
+
+## `createEventDispatcher<E>()`
+
+```typescript
+function createEventDispatcher<E extends EventMap>(): EventDispatcher<E>
+```
+
+Creates a new typed event dispatcher. Takes no arguments—the event schema is expressed entirely through the type parameter `E`.
+
+### Type parameter
+
+<ParamField path="E" type="EventMap">
+  An interface (or object type) mapping event names to their payload types. Each key becomes a valid event name; the corresponding value type becomes the required payload shape for that event.
+
+  ```typescript
+  interface AppEvents {
+    user_login: { userId: string; timestamp: number };
+    notification: { text: string; level: 'info' | 'warn' | 'error' };
+    session_end: void;
+  }
+  ```
+</ParamField>
+
+### Returns
+
+An `EventDispatcher<E>` object. See the [EventDispatcher interface](#eventdispatcher-interface) below.
+
+---
+
+## `EventDispatcher<E>` interface
+
+```typescript
+interface EventDispatcher<E extends EventMap> {
+  emit<Name extends keyof E>(name: Name, payload: E[Name]): void;
+  on<Name extends keyof E>(name: Name, handler: (payload: E[Name]) => void): Subscription;
+  events: EventBus<{ type: keyof E; payload: E[keyof E] }>;
+  close(): void;
+  [Symbol.dispose](): void;
+  [Symbol.asyncDispose](): Promise<void>;
+}
+```
+
+### Methods
+
+<ResponseField name="emit(name, payload)" type="void">
+  Broadcasts the named event to all subscribers registered with `on(name, ...)`. TypeScript requires `name` to be a key of `E` and `payload` to match `E[Name]` exactly.
+
+  <ParamField path="name" type="Name extends keyof E" required>
+    The event name. Must be a key of the `EventMap` type `E`.
+  </ParamField>
+
+  <ParamField path="payload" type="E[Name]" required>
+    The payload for the event. TypeScript infers the correct type from `name`.
+  </ParamField>
+
+  ```typescript
+  events.emit('notification', { text: 'Saved', level: 'info' });
+
+  // TypeScript error — 'level' must be 'info' | 'warn' | 'error'
+  events.emit('notification', { text: 'Bad', level: 'critical' });
+  ```
+</ResponseField>
+
+<ResponseField name="on(name, handler)" type="Subscription">
+  Subscribes to a specific event by name. Only events whose `type` matches `name` invoke `handler`. Returns a `Subscription` with an `unsubscribe()` method to stop listening.
+
+  <ParamField path="name" type="Name extends keyof E" required>
+    The event name to listen for.
+  </ParamField>
+
+  <ParamField path="handler" type="(payload: E[Name]) => void" required>
+    Called with the typed payload each time the event fires. TypeScript narrows the payload type to `E[Name]`.
+  </ParamField>
+
+  ```typescript
+  const sub = events.on('user_login', (payload) => {
+    // payload is { userId: string; timestamp: number }
+    console.log('User logged in:', payload.userId);
+  });
+
+  // Stop listening
+  sub.unsubscribe();
+  ```
+</ResponseField>
+
+<ResponseField name="events" type="EventBus<{ type: keyof E; payload: E[keyof E] }>">
+  An `EventBus` that emits `{ type, payload }` objects for every event dispatched, regardless of name. Use this property to compose the dispatcher's traffic into Observable pipelines—filtering, transforming, or combining with other streams.
+
+  ```typescript
+  dispatcher.events.subscribe(({ type, payload }) => {
+    console.log(`[audit] ${String(type)}:`, payload);
+  });
+  ```
+</ResponseField>
+
+<ResponseField name="close()" type="void">
+  Closes the underlying `EventBus`, completing all subscribers and dropping all future `emit()` calls. Safe to call more than once.
+</ResponseField>
+
+<ResponseField name="[Symbol.dispose]()" type="void">
+  Synchronous disposal alias for `close()`. Enables the `using` keyword.
+
+  ```typescript
+  {
+    using dispatcher = createEventDispatcher<AppEvents>();
+    dispatcher.emit('user_login', { userId: 'abc', timestamp: Date.now() });
+  } // dispatcher.close() called automatically
+  ```
+</ResponseField>
+
+<ResponseField name="[Symbol.asyncDispose]()" type="Promise<void>">
+  Asynchronous disposal alias for `close()`. Enables `await using` syntax.
+</ResponseField>
+
+---
+
+## Defining the event map
+
+The idiomatic pattern is to declare a named `interface` before calling `createEventDispatcher`. This keeps the schema readable and reusable across your codebase.
+
+```typescript
+interface AppEvents {
+  user_login:   { userId: string; timestamp: number };
+  user_logout:  { userId: string };
+  notification: { text: string; level: 'info' | 'warn' | 'error' };
+  data_sync:    { recordCount: number; source: string };
+}
+
+const dispatcher = createEventDispatcher<AppEvents>();
+```
+
+<Note>
+  Use `void` as the payload type for events that carry no data.
+
+  ```typescript
+  interface UIEvents {
+    modal_close: void;
+    sidebar_toggle: void;
+  }
+  ```
+</Note>
+
+---
+
+## Emitting events
+
+Call `emit(name, payload)` from anywhere that has a reference to the dispatcher. TypeScript prevents you from passing a payload that does not match the declared type.
+
+```typescript
+// Emit a login event
+dispatcher.emit('user_login', {
+  userId: 'user_42',
+  timestamp: Date.now(),
+});
+
+// Emit a notification
+dispatcher.emit('notification', {
+  text: 'Your export is ready.',
+  level: 'info',
+});
+```
+
+---
+
+## Subscribing with `on`
+
+Use `on(name, handler)` to register a listener for one specific event name. The handler only fires for that event—other events on the same dispatcher are ignored.
+
+```typescript
+const loginSub = dispatcher.on('user_login', ({ userId, timestamp }) => {
+  console.log(`${userId} logged in at ${new Date(timestamp).toISOString()}`);
+});
+
+const notifSub = dispatcher.on('notification', ({ text, level }) => {
+  if (level === 'error') {
+    console.error('[ERROR]', text);
+  } else {
+    console.log(`[${level.toUpperCase()}]`, text);
+  }
+});
+
+// Later, stop listening
+loginSub.unsubscribe();
+notifSub.unsubscribe();
+```
+
+---
+
+## Pipeline composition with `events`
+
+The `events` property exposes the raw `EventBus` so you can compose events into Observable pipelines. Every `emit()` call produces a `{ type, payload }` object on this bus.
+
+```typescript
+import { pipe } from '@okikio/observables';
+import { filter, map } from '@okikio/observables/operators';
+
+// Tap all events for logging
+dispatcher.events.subscribe(({ type, payload }) => {
+  console.log('[audit]', String(type), payload);
+});
+
+// Compose only error notifications into a separate stream
+pipe(
+  dispatcher.events,
+  filter(({ type }) => type === 'notification'),
+  map(({ payload }) => payload as AppEvents['notification']),
+  filter(({ level }) => level === 'error'),
+).subscribe(({ text }) => {
+  sendToErrorTracker(text);
+});
+```
+
+---
+
+## Resource management
+
+`EventDispatcher` supports both synchronous and asynchronous explicit resource management.
+
+<CodeGroup>
+
+```typescript using (sync)
+{
+  using dispatcher = createEventDispatcher<AppEvents>();
+
+  dispatcher.on('notification', ({ text }) => console.log(text));
+  dispatcher.emit('notification', { text: 'Hello', level: 'info' });
+
+} // dispatcher.close() called here — all subscriptions completed
+```
+
+```typescript await using (async)
+async function runSession() {
+  await using dispatcher = createEventDispatcher<AppEvents>();
+
+  dispatcher.on('user_logout', ({ userId }) => {
+    console.log('Session ended for', userId);
+  });
+
+  await performUserSession(dispatcher);
+
+} // dispatcher is closed when the function returns
+```
+
+</CodeGroup>

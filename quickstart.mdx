@@ -1,80 +1,306 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+title: "Get started with @okikio/observables"
+description: "Build a real search pipeline from scratch: create an Observable, compose operators, subscribe to results, and clean up — all in under five minutes."
 ---
 
-## Get started in three steps
+This guide walks you through the complete workflow of `@okikio/observables`: creating a source, transforming values through a pipeline, consuming results, and releasing resources. By the end you'll have a working search box that handles debouncing, filtering, and automatic request cancellation — the kind of feature that normally requires careful manual wiring.
 
-Get your documentation site running locally and make your first customization.
+<Steps>
 
-### Step 1: Set up your local environment
+<Step title="Install the package">
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+Add `@okikio/observables` to your project with your package manager:
 
-### Step 2: Deploy your changes
+<CodeGroup>
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+```bash npm
+npm install @okikio/observables
+```
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+```bash pnpm
+pnpm add @okikio/observables
+```
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+```bash yarn
+yarn add @okikio/observables
+```
 
-### Step 3: Go live
+```bash bun
+bun add @okikio/observables
+```
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+```bash deno
+deno add jsr:@okikio/observables
+```
+
+</CodeGroup>
+
+See the [installation guide](/installation) for CDN, JSR bridge, and TypeScript setup options.
+
+</Step>
+
+<Step title="Create your first Observable">
+
+An Observable wraps any async source — a DOM event, a timer, a WebSocket — and describes how to start it, emit values, and clean up when done.
+
+```typescript
+import { Observable } from "@okikio/observables";
+
+// Wrap a DOM event in an Observable
+const clicks = new Observable<MouseEvent>((observer) => {
+  const handler = (event: MouseEvent) => observer.next(event);
+  button.addEventListener("click", handler);
+
+  // Return a cleanup function — runs when the subscription closes
+  return () => button.removeEventListener("click", handler);
+});
+```
+
+The subscriber function receives an `observer` with three methods:
+
+- `observer.next(value)` — emit a value to subscribers
+- `observer.error(err)` — signal an unrecoverable error (terminates the subscription)
+- `observer.complete()` — signal that no more values are coming (terminates the subscription)
+
+<Tip>
+  Nothing happens until someone calls `subscribe()`. Creating an Observable just stores the subscriber function; the work starts on demand.
+</Tip>
+
+For simple cases, use the factory methods instead of writing a subscriber by hand:
+
+```typescript
+import { Observable } from "@okikio/observables";
+
+// Emit a fixed set of values then complete
+Observable.of(1, 2, 3);
+
+// Convert a Promise, array, or async iterable into an Observable
+Observable.from(fetch("/api/data"));
+Observable.from([10, 20, 30]);
+```
+
+</Step>
+
+<Step title="Build a pipeline with pipe, filter, and map">
+
+Operators are functions that transform an Observable into a new Observable. Chain them with `pipe`:
+
+```typescript
+import { debounce, filter, map, pipe, switchMap } from "@okikio/observables";
+import { Observable } from "@okikio/observables";
+
+// A stream of search queries from an input element
+const inputEvents = new Observable<string>((observer) => {
+  const handler = (e: Event) =>
+    observer.next((e.target as HTMLInputElement).value);
+  searchInput.addEventListener("input", handler);
+  return () => searchInput.removeEventListener("input", handler);
+});
+
+// Build the search pipeline
+const searchResults = pipe(
+  inputEvents,
+  debounce(300),                              // Wait 300ms after the user stops typing
+  filter((query) => query.length >= 3),       // Skip short queries
+  switchMap((query) =>                        // Cancel previous fetch, start new one
+    pipe(
+      Observable.from(fetch(`/search?q=${query}`)),
+      map((response) => response.json()),
+    )
+  ),
+);
+```
+
+Operators read left-to-right, like `Array.map().filter()` but for values that arrive over time. `switchMap` handles a common async pattern: when a new value arrives, it cancels any in-flight work from the previous value — exactly what you want for search.
+
+<Info>
+  `pipe` supports up to 19 operators per call and preserves TypeScript types across the full chain. Split very long chains into named helpers if the type inference starts fighting you.
+</Info>
+
+The built-in operator set covers the most common transforms:
+
+| Category | Operators |
+|---|---|
+| Transform | `map`, `scan`, `tap` |
+| Filter | `filter`, `find`, `first`, `take`, `drop`, `changed`, `unique` |
+| Async coordination | `switchMap`, `mergeMap`, `concatMap` |
+| Combination | `withLatestFrom`, `combineLatestWith`, `zipWith`, `raceWith` |
+| Timing | `debounce`, `throttle` |
+| Error recovery | `catchErrors`, `ignoreErrors`, `mapErrors`, `tapError` |
+
+</Step>
+
+<Step title="Subscribe and consume values">
+
+Call `subscribe` to start the pipeline and receive values:
+
+```typescript
+// Observer object — recommended for error handling
+const subscription = searchResults.subscribe({
+  next: (results) => updateSearchResults(results),
+  error: (err) => handleSearchError(err),
+  complete: () => console.log("Stream finished"),
+});
+```
+
+You can also pass functions directly:
+
+```typescript
+// Shorthand: next, error, complete as separate arguments
+const subscription = searchResults.subscribe(
+  (results) => updateSearchResults(results),
+  (err) => handleSearchError(err),
+);
+```
+
+For Promise-style one-shot consumption, use `forEach`:
+
+```typescript
+await Observable.of(1, 2, 3).forEach((value, index) => {
+  console.log(index, value);
+});
+```
+
+For async iteration with backpressure control, use `for await...of` or `pull`:
+
+```typescript
+// Default async iteration (buffer of 64)
+for await (const value of searchResults) {
+  console.log(value);
+}
+
+// Controlled buffer size — producer pauses when buffer fills
+for await (const chunk of largeDataStream.pull({ strategy: { highWaterMark: 8 } })) {
+  await processChunk(chunk);
+}
+```
+
+</Step>
+
+<Step title="Clean up with using or unsubscribe">
+
+Every call to `subscribe` returns a `Subscription`. Infinite streams (DOM events, timers, WebSockets) keep running until you stop them explicitly.
+
+**Option 1: `using` declaration (recommended)**
+
+The `using` keyword calls `Symbol.dispose` automatically when the variable goes out of scope:
+
+```typescript
+function initSearchBox() {
+  using subscription = searchResults.subscribe({
+    next: (results) => updateSearchResults(results),
+    error: (err) => handleSearchError(err),
+  });
+
+  // ... other setup work ...
+
+} // subscription.unsubscribe() is called automatically here
+```
+
+**Option 2: manual `unsubscribe`**
+
+Call `unsubscribe()` explicitly when you're done:
+
+```typescript
+const subscription = searchResults.subscribe({
+  next: (results) => updateSearchResults(results),
+});
+
+// Later — for example, when a component unmounts
+subscription.unsubscribe();
+```
+
+**Option 3: `AbortSignal`**
+
+Pass an `AbortSignal` to tie the subscription lifetime to an `AbortController`:
+
+```typescript
+const controller = new AbortController();
+
+searchResults.subscribe(
+  { next: (results) => updateSearchResults(results) },
+  { signal: controller.signal },
+);
+
+// Unsubscribe by aborting the controller
+controller.abort();
+```
+
+<Tip>
+  The cleanup function you return from the subscriber body runs exactly once, no matter which path closes the subscription — `unsubscribe()`, `error()`, `complete()`, or `using`. You don't need to guard against double cleanup.
+</Tip>
+
+</Step>
+
+</Steps>
+
+## Putting it all together
+
+Here's the full search box example — compare it with the equivalent manual version:
+
+```typescript
+// Before: manual timers, state, and cancellation
+let searchTimeout: number;
+
+searchInput.addEventListener("input", async (event) => {
+  const query = (event.target as HTMLInputElement).value;
+  clearTimeout(searchTimeout);
+  searchTimeout = setTimeout(async () => {
+    if (query.length < 3) return;
+    try {
+      const response = await fetch(`/search?q=${query}`);
+      updateSearchResults(await response.json());
+    } catch (err) {
+      handleSearchError(err);
+    }
+  }, 300);
+});
+// Memory leak: event listener never removed
+```
+
+```typescript
+// After: composable, safe, and self-cleaning
+import { debounce, filter, map, Observable, pipe, switchMap } from "@okikio/observables";
+
+const inputEvents = new Observable<string>((observer) => {
+  const handler = (e: Event) =>
+    observer.next((e.target as HTMLInputElement).value);
+  searchInput.addEventListener("input", handler);
+  return () => searchInput.removeEventListener("input", handler);
+});
+
+const searchResults = pipe(
+  inputEvents,
+  debounce(300),
+  filter((query) => query.length >= 3),
+  switchMap((query) =>
+    pipe(
+      Observable.from(fetch(`/search?q=${query}`)),
+      map((res) => res.json()),
+    )
+  ),
+);
+
+using subscription = searchResults.subscribe({
+  next: (results) => updateSearchResults(results),
+  error: (err) => handleSearchError(err),
+});
+// Subscription and event listener both cleaned up when subscription leaves scope
+```
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="Core concepts" icon="book" href="/concepts/observables">
+    Understand the Observable lifecycle, subscriptions, and observer protocol.
+  </Card>
+  <Card title="Building pipelines" icon="pipe-section" href="/guides/pipelines">
+    Compose operators into readable, typed data pipelines.
+  </Card>
+  <Card title="Error handling" icon="shield" href="/concepts/error-handling">
+    Choose the right error mode for each part of your pipeline.
+  </Card>
+  <Card title="API reference" icon="code" href="/api/observable">
+    Full signatures for Observable, pipe, subscribe, and every operator.
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

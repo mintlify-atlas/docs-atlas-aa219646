@@ -1,0 +1,606 @@
+---
+title: "Core operators: map, filter, scan, batch, and more"
+description: "Reference for core stream operators: map, filter, scan, take, drop, find, findIndex, unique, changed, every, some, batch, and toArray."
+---
+
+Core operators are the building blocks of every pipeline. They cover the array-like side of stream processing: transform each value with `map`, keep only the values you want with `filter`, accumulate a running total with `scan`, or answer questions about the stream with `find`, `every`, and `some`. If you know `Array.map()`, `Array.filter()`, and `Array.reduce()`, you already know the shape of this work — the difference is that values arrive over time instead of all at once. All core operators respect the pass-through error model: your callback only ever sees clean data values, while `ObservableError` instances move downstream untouched until an error-focused operator handles them.
+
+---
+
+## map
+
+Transforms each data item. Errors flow through unchanged.
+
+```typescript
+function map<T, R>(
+  project: (value: ExcludeError<T>, index: number) => R,
+): Operator<T | ObservableError, R | ObservableError>
+```
+
+Your `project` function receives only successful values — it never sees an `ObservableError`. If `project` throws, the thrown value is wrapped in an `ObservableError` and forwarded downstream in pass-through mode.
+
+<ParamField path="project" type="(value: ExcludeError<T>, index: number) => R" required>
+  Function that transforms each data value. Receives the current value and its
+  zero-based index among data items only (errors do not increment the index).
+</ParamField>
+
+```typescript
+import { pipe, map, from } from "@okikio/observables";
+
+pipe(
+  from([1, 2, 3]),
+  map((n) => n * 2),
+).subscribe(console.log);
+// 2, 4, 6
+```
+
+<Tip>
+  Chain multiple `map` calls freely. Each stage only sees the data values it
+  cares about, and errors accumulate separately without interrupting your
+  transformation chain.
+</Tip>
+
+```typescript
+// Errors flow through — map only touches clean values
+pipe(
+  userIds,
+  map((id) => fetchUser(id)),       // Some API calls may fail
+  map((user) => user.name),         // Only runs on real users
+  map((name) => name.toUpperCase()), // Only runs on real names
+);
+// Result: [Name, ObservableError, Name, ...]
+```
+
+---
+
+## filter
+
+Keeps data items that pass your test. Errors always pass through regardless of the predicate.
+
+```typescript
+function filter<T>(
+  predicate: (value: ExcludeError<T>, index: number) => boolean,
+): Operator<T | ObservableError, ExcludeError<T> | ObservableError>
+```
+
+<ParamField path="predicate" type="(value: ExcludeError<T>, index: number) => boolean" required>
+  Test function called for each data value. Return `true` to keep the value,
+  `false` to drop it. The index counts only data items, not errors.
+</ParamField>
+
+```typescript
+import { pipe, filter, from } from "@okikio/observables";
+
+pipe(
+  from([1, 2, 3, 4, 5]),
+  filter((n) => n % 2 === 0),
+).subscribe(console.log);
+// 2, 4
+```
+
+```typescript
+// Errors are preserved even when data is filtered out
+pipe(
+  users,
+  filter((user) => user.isActive),   // Tests only real users
+  filter((user) => user.age >= 18),  // Chain multiple filters
+);
+// Result: filtered users + all errors preserved
+```
+
+---
+
+## scan
+
+Builds a running accumulation from data values, emitting the current total after each input. The seed value is emitted immediately when the stream starts.
+
+```typescript
+function scan<T, R>(
+  accumulator: (acc: R, value: ExcludeError<T>, index: number) => R,
+  seed: R,
+): Operator<T | ObservableError, R | ObservableError>
+```
+
+`scan` is the stream equivalent of `Array.reduce()`, but it emits each intermediate result rather than just the final one. Errors pass through and do not affect the accumulator state.
+
+<ParamField path="accumulator" type="(acc: R, value: ExcludeError<T>, index: number) => R" required>
+  Function that combines the current accumulated value with a new data value.
+  Called once per successful data item. The index counts only data items.
+</ParamField>
+
+<ParamField path="seed" type="R" required>
+  Initial accumulator value. Emitted immediately as the first output before any
+  source values are processed.
+</ParamField>
+
+```typescript
+import { pipe, scan, from } from "@okikio/observables";
+
+pipe(
+  from([1, 2, 3, 4]),
+  scan((total, n) => total + n, 0),
+).subscribe(console.log);
+// 0, 1, 3, 6, 10
+```
+
+<Note>
+  The seed value is always emitted first. If the source produces no values at
+  all, you still receive the seed as output.
+</Note>
+
+```typescript
+// Running cart total — errors don't corrupt the running total
+pipe(
+  productIds,
+  map((id) => fetchPrice(id)),
+  scan((total, price) => total + price, 0),
+);
+// Result: [0, 10.00, ObservableError, 35.00, 42.50, ...]
+```
+
+---
+
+## take
+
+Takes the first N data items, then terminates the stream. Errors do not count toward the limit and flow through until the limit is reached.
+
+```typescript
+function take<T>(
+  count: number,
+): Operator<T | ObservableError, ExcludeError<T> | ObservableError>
+```
+
+<ParamField path="count" type="number" required>
+  How many data items to take before terminating. Errors that appear before the
+  limit is reached are forwarded downstream but do not consume a slot.
+</ParamField>
+
+```typescript
+import { pipe, take, from } from "@okikio/observables";
+
+pipe(
+  from([10, 20, 30, 40, 50]),
+  take(3),
+).subscribe(console.log);
+// 10, 20, 30
+```
+
+```typescript
+// Pagination: guarantee exactly 10 successful products
+pipe(
+  productIds,
+  map((id) => fetchProduct(id)),
+  filter((p) => p.rating > 4),
+  take(10),
+);
+```
+
+<Warning>
+  The stream terminates immediately after the Nth data item is emitted. Any
+  remaining source values are not processed.
+</Warning>
+
+---
+
+## drop
+
+Skips the first N data items, then forwards everything that follows. Errors do not count toward the skip count and flow through immediately.
+
+```typescript
+function drop<T>(
+  count: number,
+): Operator<T | ObservableError, ExcludeError<T> | ObservableError>
+```
+
+<ParamField path="count" type="number" required>
+  How many data items to skip before forwarding. Errors that arrive during the
+  skip window are forwarded immediately without consuming a skip slot.
+</ParamField>
+
+```typescript
+import { pipe, drop, from } from "@okikio/observables";
+
+pipe(
+  from([10, 20, 30, 40, 50]),
+  drop(2),
+).subscribe(console.log);
+// 30, 40, 50
+```
+
+```typescript
+// Offset pagination: page 2 means skip 20 successful items, take the next 20
+pipe(
+  productIds,
+  map((id) => fetchProduct(id)),
+  drop(20),
+  take(20),
+);
+```
+
+---
+
+## tap
+
+Runs a side-effect function on each data value without modifying the stream. Data flows through unchanged. Errors are skipped by `tap` and forwarded as-is.
+
+```typescript
+function tap<T>(
+  fn: (value: ExcludeError<T>) => void,
+): Operator<T | ObservableError, T | ObservableError>
+```
+
+<ParamField path="fn" type="(value: ExcludeError<T>) => void" required>
+  Side-effect function to call on each data value. Its return value is ignored.
+  Errors are not passed to this function.
+</ParamField>
+
+```typescript
+import { pipe, tap, map, from } from "@okikio/observables";
+
+pipe(
+  from([1, 2, 3]),
+  map((n) => n * 10),
+  tap((n) => console.log("Produced:", n)),
+  map((n) => n + 1),
+).subscribe(console.log);
+// Produced: 10
+// 11
+// Produced: 20
+// 21
+// ...
+```
+
+<Tip>
+  Use `tap` for logging, analytics tracking, cache warming, and progress
+  indicators. It never changes what downstream receives.
+</Tip>
+
+```typescript
+pipe(
+  userIds,
+  map((id) => fetchUser(id)),
+  tap((user) => analytics.track("user_loaded", { id: user.id })),
+  filter((user) => user.isActive),
+);
+```
+
+---
+
+## find
+
+Finds the first data value that passes the test, emits it, and terminates the stream.
+
+```typescript
+function find<T>(
+  predicate: (value: ExcludeError<T>, index: number) => boolean,
+): Operator<T | ObservableError, T | ObservableError>
+```
+
+<ParamField path="predicate" type="(value: ExcludeError<T>, index: number) => boolean" required>
+  Test function. The stream stops immediately after the first value that returns
+  `true`. Returns nothing if no value matches before the source completes.
+</ParamField>
+
+```typescript
+import { pipe, find, from } from "@okikio/observables";
+
+pipe(
+  from([1, 3, 4, 6, 8]),
+  find((n) => n % 2 === 0),
+).subscribe(console.log);
+// 4
+```
+
+---
+
+## findIndex
+
+Finds the zero-based index of the first data value that passes the test. Emits `-1` if no value matches before the source completes.
+
+```typescript
+function findIndex<T>(
+  predicate: (value: ExcludeError<T>, index: number) => boolean,
+): Operator<T | ObservableError, number | ObservableError>
+```
+
+<ParamField path="predicate" type="(value: ExcludeError<T>, index: number) => boolean" required>
+  Test function called for each data value with its zero-based index. The stream
+  terminates early as soon as a match is found.
+</ParamField>
+
+```typescript
+import { pipe, findIndex, from } from "@okikio/observables";
+
+pipe(
+  from([1, 3, 4, 6]),
+  findIndex((n) => n % 2 === 0),
+).subscribe(console.log);
+// 2  (index of the first even number, 4)
+```
+
+---
+
+## first
+
+Emits the first data value in the stream, or the first value that satisfies an optional predicate, then terminates.
+
+```typescript
+// Without predicate — emits index 0
+function first<T>(): Operator<T | ObservableError, T | ObservableError>
+
+// With predicate — equivalent to find(predicate)
+function first<T>(
+  predicate: (value: ExcludeError<T>, index: number) => boolean,
+): Operator<T | ObservableError, T | ObservableError>
+```
+
+<ParamField path="predicate" type="(value: ExcludeError<T>, index: number) => boolean">
+  Optional test function. When omitted, `first()` emits the value at index `0`.
+  When provided, behaves like `find(predicate)`.
+</ParamField>
+
+```typescript
+import { pipe, first, from } from "@okikio/observables";
+
+pipe(
+  from([10, 20, 30]),
+  first(),
+).subscribe(console.log);
+// 10
+
+pipe(
+  from([1, 2, 3, 4, 5]),
+  first((n) => n > 3),
+).subscribe(console.log);
+// 4
+```
+
+---
+
+## elementAt
+
+Emits the data value at a specific zero-based index, then terminates. Emits nothing if the stream ends before reaching that position.
+
+```typescript
+function elementAt<T>(
+  targetIndex: number,
+): Operator<T | ObservableError, T | ObservableError>
+```
+
+<ParamField path="targetIndex" type="number" required>
+  Zero-based index of the data value to emit. Must be a non-negative integer;
+  throws `RangeError` otherwise. Errors do not count toward this index.
+</ParamField>
+
+```typescript
+import { pipe, elementAt, from } from "@okikio/observables";
+
+pipe(
+  from(["a", "b", "c", "d"]),
+  elementAt(2),
+).subscribe(console.log);
+// "c"
+```
+
+---
+
+## unique
+
+Removes duplicate data values and keeps only the first occurrence of each. You can supply a key selector when uniqueness should be based on a derived field.
+
+```typescript
+function unique<T, K = T>(
+  keySelector?: (value: ExcludeError<T>) => K,
+): Operator<T | ObservableError, ExcludeError<T> | ObservableError>
+```
+
+<ParamField path="keySelector" type="(value: ExcludeError<T>) => K">
+  Optional function that extracts a comparison key. When omitted, the full value
+  is used. Uniqueness is determined by `Set` membership on the extracted key.
+</ParamField>
+
+```typescript
+import { pipe, unique, from } from "@okikio/observables";
+
+pipe(
+  from([1, 2, 2, 3, 1, 4]),
+  unique(),
+).subscribe(console.log);
+// 1, 2, 3, 4
+
+// Deduplicate objects by a field
+pipe(
+  from([
+    { id: 1, name: "Alice" },
+    { id: 2, name: "Bob" },
+    { id: 1, name: "Alice (duplicate)" },
+  ]),
+  unique((user) => user.id),
+).subscribe(console.log);
+// { id: 1, name: "Alice" }
+// { id: 2, name: "Bob" }
+```
+
+---
+
+## changed
+
+Emits a value only when it differs from the previous one. Equivalent to `distinctUntilChanged` in other reactive libraries. Configurable comparison key and equality function.
+
+```typescript
+function changed<T, K = ExcludeError<T>>(
+  options?: ChangedOptions<T, K>,
+): Operator<T | ObservableError, T | ObservableError>
+```
+
+```typescript
+interface ChangedOptions<T, K = ExcludeError<T>> {
+  by?: (value: ExcludeError<T>, index: number) => K;
+  equals?: (previous: K, current: K) => boolean;
+  emitFirst?: boolean; // default: true
+}
+```
+
+<ParamField path="options.by" type="(value: ExcludeError<T>, index: number) => K">
+  Extracts the comparison key from each value. Defaults to the full value.
+</ParamField>
+
+<ParamField path="options.equals" type="(previous: K, current: K) => boolean">
+  Custom equality test. Defaults to `Object.is()`.
+</ParamField>
+
+<ParamField path="options.emitFirst" type="boolean">
+  Whether to emit the first value unconditionally. Defaults to `true`.
+</ParamField>
+
+```typescript
+import { pipe, changed, from } from "@okikio/observables";
+
+pipe(
+  from([1, 1, 2, 2, 2, 1, 3]),
+  changed(),
+).subscribe(console.log);
+// 1, 2, 1, 3
+
+// Compare by a derived field
+pipe(
+  stateUpdates,
+  changed({ by: (state) => state.userId }),
+).subscribe((state) => console.log("User changed:", state.userId));
+```
+
+---
+
+## every
+
+Returns `true` if every data value passes the test; `false` as soon as one fails. Terminates early on the first failure.
+
+```typescript
+function every<T>(
+  predicate: (value: ExcludeError<T>, index: number) => boolean,
+): Operator<T | ObservableError, boolean | ObservableError>
+```
+
+<ParamField path="predicate" type="(value: ExcludeError<T>, index: number) => boolean" required>
+  Test function applied to each data value. On the first `false`, the stream
+  emits `false` and terminates. If the source completes without a failure,
+  emits `true`.
+</ParamField>
+
+```typescript
+import { pipe, every, from } from "@okikio/observables";
+
+let result: boolean | undefined;
+await pipe(
+  from([2, 4, 6]),
+  every((n) => n % 2 === 0),
+).forEach((v) => { result = v; });
+// result === true
+
+let result2: boolean | undefined;
+await pipe(
+  from([2, 3, 6]),
+  every((n) => n % 2 === 0),
+).forEach((v) => { result2 = v; });
+// result2 === false
+```
+
+---
+
+## some
+
+Returns `true` if at least one data value passes the test; `false` if the source completes without a match. Terminates early on the first match.
+
+```typescript
+function some<T>(
+  predicate: (value: ExcludeError<T>, index: number) => boolean,
+): Operator<T | ObservableError, boolean | ObservableError>
+```
+
+<ParamField path="predicate" type="(value: ExcludeError<T>, index: number) => boolean" required>
+  Test function applied to each data value. On the first `true`, the stream
+  emits `true` and terminates. If the source completes without a match,
+  emits `false`.
+</ParamField>
+
+```typescript
+import { pipe, some, from } from "@okikio/observables";
+
+let result: boolean | undefined;
+await pipe(
+  from([1, 3, 4]),
+  some((n) => n % 2 === 0),
+).forEach((v) => { result = v; });
+// result === true
+```
+
+---
+
+## batch
+
+Groups data values into arrays of a fixed size. Emits each full batch as an array, and emits a partial batch if the source completes before filling the last group. Errors pass through unchanged without being included in batches.
+
+```typescript
+function batch<T>(
+  size: number,
+): Operator<T | ObservableError, T[] | ObservableError>
+```
+
+<ParamField path="size" type="number" required>
+  Number of data values per batch. Must be greater than 0; throws `Error` otherwise. Errors do not count toward this size and are forwarded immediately.
+</ParamField>
+
+```typescript
+import { pipe, batch, from } from "@okikio/observables";
+
+pipe(
+  from([1, 2, 3, 4, 5, 6, 7, 8]),
+  batch(3),
+).subscribe(console.log);
+// [1, 2, 3]
+// [4, 5, 6]
+// [7, 8]   — partial final batch
+```
+
+```typescript
+// Bulk database insert — process rows in batches of 100
+pipe(
+  from(csvRows),
+  batch(100),
+).subscribe((rows) => db.insertMany(rows));
+```
+
+<Tip>
+  Use `batch` when downstream work is more efficient in bulk, such as database
+  inserts, API requests with array payloads, or rendering chunks.
+</Tip>
+
+---
+
+## toArray
+
+Collects all data values and emits them as a single array when the source completes. Nothing is emitted until the source is done; errors pass through unchanged.
+
+```typescript
+function toArray<T>(): Operator<
+  T | ObservableError,
+  T[] | ObservableError
+>
+```
+
+```typescript
+import { pipe, toArray, from } from "@okikio/observables";
+
+let values: number[] | undefined;
+await pipe(
+  from([1, 2, 3, 4, 5]),
+  toArray(),
+).forEach((arr) => { values = arr as number[]; });
+// values === [1, 2, 3, 4, 5]
+```
+
+<Note>
+  `toArray` buffers the entire stream in memory. For large streams, prefer
+  `batch(size)` to process values incrementally, or use `for await...of` with
+  `pull()` for backpressure control.
+</Note>

@@ -1,0 +1,297 @@
+---
+title: "EventBus — multicast Observable for pub/sub"
+description: "API reference for EventBus including emit, subscribe, close, replay buffering with withReplay, and one-shot awaiting with waitForEvent."
+---
+
+`EventBus<T>` is a multicast Observable that sends every emitted value to all active subscribers simultaneously. Unlike a plain `Observable`—where each `subscribe()` call triggers an independent execution—an `EventBus` has a single shared channel: one `emit()` call reaches every listener. Think of it as a lightweight `EventTarget` for arbitrary typed payloads, without the DOM overhead. It is the foundation for pub/sub patterns, socket fan-out, UI event bridges, and app-wide notification systems.
+
+## `EventBus<T>`
+
+```typescript
+class EventBus<T> extends Observable<T>
+```
+
+Extends `Observable<T>`. Starts with no subscribers and no retained history. Subscribers receive only values emitted after they subscribe, unless you wrap the bus with [`withReplay`](#withreplay).
+
+### Constructor
+
+```typescript
+new EventBus<T>()
+```
+
+Creates a new bus with no subscribers. No arguments required.
+
+```typescript
+const bus = new EventBus<string>();
+```
+
+### Properties
+
+<ResponseField name="events" type="Observable<T>">
+  Read-only view of the bus as a plain `Observable<T>`. Pass this to code that should listen but never call `emit()`. Because `EventBus` extends `Observable`, `events` simply returns `this`.
+
+  ```typescript
+  const readOnly: Observable<string> = bus.events;
+  readOnly.subscribe((msg) => console.log(msg));
+  ```
+</ResponseField>
+
+### Methods
+
+<ResponseField name="emit(value)" type="void">
+  Sends `value` synchronously to every currently active subscriber. Calls made after `close()` are silently ignored.
+
+  <ParamField path="value" type="T" required>
+    The value to broadcast to all subscribers.
+  </ParamField>
+
+  ```typescript
+  const bus = new EventBus<number>();
+
+  bus.subscribe((n) => console.log('A:', n));
+  bus.subscribe((n) => console.log('B:', n));
+
+  bus.emit(42);
+  // A: 42
+  // B: 42
+  ```
+</ResponseField>
+
+<ResponseField name="close()" type="void">
+  Completes every active subscriber and prevents all future `emit()` calls from being delivered. After closing, new subscribers receive an immediate completion signal. Safe to call more than once—subsequent calls are no-ops.
+
+  ```typescript
+  const bus = new EventBus<string>();
+  bus.subscribe({ complete: () => console.log('done') });
+
+  bus.close();
+  // done
+  bus.emit('ignored'); // silently dropped
+  ```
+</ResponseField>
+
+<ResponseField name="[Symbol.dispose]()" type="void">
+  Synchronous disposal alias for `close()`. Enables the `using` keyword from the [Explicit Resource Management](https://tc39.es/proposal-explicit-resource-management/) proposal.
+
+  ```typescript
+  {
+    using bus = new EventBus<string>();
+    bus.emit('hello');
+  } // bus.close() is called automatically here
+  ```
+</ResponseField>
+
+<ResponseField name="[Symbol.asyncDispose]()" type="Promise<void>">
+  Asynchronous disposal alias for `close()`. Enables `await using` syntax.
+
+  ```typescript
+  async function run() {
+    await using bus = new EventBus<string>();
+    bus.emit('hello');
+  } // bus.close() is awaited automatically
+  ```
+</ResponseField>
+
+### Basic pub/sub example
+
+```typescript
+const bus = new EventBus<{ user: string; action: string }>();
+
+const subA = bus.subscribe((event) => {
+  console.log(`[Logger] ${event.user} did ${event.action}`);
+});
+
+const subB = bus.subscribe((event) => {
+  if (event.action === 'logout') {
+    console.log(`[Auth] Invalidating session for ${event.user}`);
+  }
+});
+
+bus.emit({ user: 'alice', action: 'login' });
+bus.emit({ user: 'alice', action: 'logout' });
+
+subA.unsubscribe();
+bus.close();
+```
+
+---
+
+## `withReplay<T>`
+
+```typescript
+function withReplay<T>(
+  source: Observable<T>,
+  options?: ReplayOptions
+): Observable<T>
+```
+
+Wraps any `Observable<T>`—including an `EventBus<T>`—and adds a replay buffer. New subscribers receive buffered values immediately on subscription, then continue receiving live values alongside existing subscribers.
+
+Without replay, each new subscriber misses every value emitted before it subscribed. With replay, late subscribers can catch up to a configurable window of recent emissions.
+
+<Info>
+  Infinite buffers are internally capped at **1000 items** to prevent out-of-memory crashes in runtimes like Deno and Node.js. Set an explicit `count` for production streams.
+</Info>
+
+### Parameters
+
+<ParamField path="source" type="Observable<T>" required>
+  The source Observable to add replay behavior to. Usually an `EventBus<T>` but works with any cold or hot Observable.
+</ParamField>
+
+<ParamField path="options.count" type="number" default="Infinity">
+  Maximum number of values to retain in the replay buffer. When the buffer is full, the oldest value is evicted (FIFO). Accepts `Infinity` for unbounded buffering (internally capped at 1000).
+</ParamField>
+
+<ParamField path="options.mode" type="'eager' | 'lazy'" default="'lazy'">
+  Controls when the replay Observable connects to the source.
+
+  - **`'lazy'`** — Connects only when the first subscriber arrives. Disconnects and clears the buffer when the last subscriber leaves. Best for expensive sources that should not run without consumers.
+  - **`'eager'`** — Connects immediately, regardless of subscriber count. Keeps buffering even with zero active subscribers. Use when you cannot afford to miss events between subscriber waves.
+</ParamField>
+
+### Returns
+
+A new `Observable<T>` that replays buffered values to each new subscriber before forwarding live emissions.
+
+### Eager vs lazy mode
+
+```typescript
+const bus = new EventBus<string>();
+
+// Lazy (default) — connects only when someone is listening
+const lazyShared = withReplay(bus, { count: 3, mode: 'lazy' });
+
+// Eager — connects immediately, never misses an event
+const eagerShared = withReplay(bus, { count: 100, mode: 'eager' });
+```
+
+<Tabs>
+  <Tab title="Lazy mode">
+    ```typescript
+    const source = new EventBus<number>();
+    const shared = withReplay(source, { count: 2, mode: 'lazy' });
+
+    source.emit(1); // no subscribers yet — not buffered
+
+    const sub = shared.subscribe((n) => console.log('got:', n));
+
+    source.emit(2); // buffered and delivered immediately
+    source.emit(3); // buffered and delivered immediately
+
+    sub.unsubscribe(); // buffer cleared, source disconnected
+
+    const late = shared.subscribe((n) => console.log('late:', n));
+    // late subscriber sees nothing — buffer was cleared
+    ```
+  </Tab>
+  <Tab title="Eager mode">
+    ```typescript
+    const source = new EventBus<number>();
+    const shared = withReplay(source, { count: 2, mode: 'eager' });
+
+    source.emit(1); // buffered immediately (no subscribers needed)
+    source.emit(2); // buffered
+
+    const sub = shared.subscribe((n) => console.log('got:', n));
+    // got: 1
+    // got: 2
+
+    source.emit(3); // delivered live
+    // got: 3
+    ```
+  </Tab>
+</Tabs>
+
+### Caching an expensive Observable
+
+```typescript
+const apiCall = new Observable<Response>((subscriber) => {
+  console.log('Fetching...');
+  fetch('/api/data').then(
+    (res) => { subscriber.next(res); subscriber.complete(); },
+    (err) => subscriber.error(err),
+  );
+});
+
+// Without replay: each subscriber triggers a new fetch
+// With replay: source runs once, result shared
+const cached = withReplay(apiCall, { count: 1, mode: 'lazy' });
+
+cached.subscribe((res) => console.log('Sub A:', res.status));
+cached.subscribe((res) => console.log('Sub B:', res.status));
+// Fetching... (only once)
+// Sub A: 200
+// Sub B: 200
+```
+
+<Warning>
+  **Memory considerations** — In `'eager'` mode, the buffer holds references even when no subscribers exist. Always set a finite `count` for long-running streams to prevent unbounded growth.
+</Warning>
+
+---
+
+## `waitForEvent<E, K>`
+
+```typescript
+function waitForEvent<E extends EventMap, K extends keyof E>(
+  bus: { events: Observable<{ type: keyof E; payload: E[keyof E] }> },
+  type: K,
+  options?: WaitForEventOptions
+): Promise<E[K] | undefined>
+```
+
+Returns a `Promise` that resolves with the payload of the next matching event. Ideal for imperative code that needs to `await` a specific event exactly once rather than setting up a subscription.
+
+### Parameters
+
+<ParamField path="bus" type="{ events: Observable<{ type: keyof E; payload: E[keyof E] }> }" required>
+  Any object with an `events` property shaped like an `EventBus` or `EventDispatcher`. In practice this is always an `EventDispatcher<E>` returned by [`createEventDispatcher`](/api/event-dispatcher).
+</ParamField>
+
+<ParamField path="type" type="K" required>
+  The event name to wait for. TypeScript narrows the resolved payload type to `E[K]`.
+</ParamField>
+
+<ParamField path="options.signal" type="AbortSignal">
+  An `AbortSignal` to cancel waiting. If the signal is already aborted before the call, the returned promise rejects immediately with `signal.reason`. If it aborts while waiting, the promise also rejects with `signal.reason`.
+</ParamField>
+
+<ParamField path="options.throwOnClose" type="boolean" default="false">
+  When `true`, the promise rejects with an `Error` if the underlying bus closes before the target event fires. When `false` (the default), the promise resolves with `undefined` on close.
+</ParamField>
+
+### Returns
+
+`Promise<E[K] | undefined>` — resolves with the event payload when the event fires, `undefined` if the bus closed and `throwOnClose` is `false`, or rejects on error or abort.
+
+### Usage
+
+```typescript
+import { createEventDispatcher, waitForEvent } from '@okikio/observables';
+
+interface AppEvents {
+  'user:login': { userId: string };
+  'user:logout': void;
+}
+
+const dispatcher = createEventDispatcher<AppEvents>();
+
+// Await the next login event
+const payload = await waitForEvent(dispatcher, 'user:login');
+console.log('Logged in:', payload?.userId);
+
+// With abort support
+const controller = new AbortController();
+setTimeout(() => controller.abort(), 5000);
+
+try {
+  const payload = await waitForEvent(dispatcher, 'user:login', {
+    signal: controller.signal,
+    throwOnClose: true,
+  });
+  console.log('Got login:', payload?.userId);
+} catch (err) {
+  console.error('Timed out or bus closed:', err);
+}
+```

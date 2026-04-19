@@ -1,0 +1,494 @@
+---
+title: "Observable — core class reference"
+description: "Complete API reference for the Observable class including constructor, static methods, and instance methods for building push-based async streams."
+---
+
+`Observable<T>` is the central abstraction in `@okikio/observables`. It models a **push-based stream of values over time** — think of it as a multi-value `Promise` that keeps delivering values until you cancel it or it finishes naturally. Where a `Promise` resolves once and stays settled, an Observable can emit zero, one, or many values, signal errors, and clean up after itself deterministically via a teardown function you return from the subscriber body.
+
+Nothing runs until you call `subscribe()`. Each call to `subscribe()` starts a fresh, independent execution of the subscriber function, which means two subscribers on the same Observable get separate event listeners, timers, or fetches — isolation by default. The teardown function returned by the subscriber is called exactly once when the subscription closes, whether through normal completion, an error, or explicit cancellation.
+
+---
+
+## Teardown type
+
+Before looking at the constructor, it is important to understand the `Teardown` type, because you return one from every subscriber function.
+
+```typescript
+type Teardown =
+  | (() => void)
+  | { unsubscribe(): void }
+  | Disposable
+  | AsyncDisposable
+  | null
+  | undefined
+  | void;
+```
+
+The subscriber can return a **plain function**, an **object with `unsubscribe()`**, a synchronous **`Disposable`** (TC39 `using`), or an asynchronous **`AsyncDisposable`** (`await using`). All forms are equivalent in meaning: when the subscription closes, clean up exactly once.
+
+<AccordionGroup>
+  <Accordion title="Teardown examples">
+
+```typescript
+// Plain function (most common)
+new Observable<number>((observer) => {
+  const timer = setInterval(() => observer.next(Date.now()), 1000);
+  return () => clearInterval(timer);
+});
+
+// Object with unsubscribe()
+new Observable<string>((observer) => {
+  const ws = new WebSocket("wss://example.com");
+  ws.onmessage = (e) => observer.next(e.data);
+  ws.onclose = () => observer.complete();
+  return { unsubscribe: () => ws.close() };
+});
+
+// TC39 Disposable
+new Observable<Event>((observer) => {
+  const controller = new AbortController();
+  fetch("/api", { signal: controller.signal })
+    .then((r) => r.json())
+    .then((data) => { observer.next(data); observer.complete(); })
+    .catch((err) => observer.error(err));
+  return { [Symbol.dispose]: () => controller.abort() };
+});
+```
+
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Constructor
+
+```typescript
+new Observable<T>(subscribeFn: (obs: SubscriptionObserver<T>) => Teardown)
+```
+
+Creates a new `Observable`. Creating one does **not** start any work — it only stores the subscriber function for later.
+
+<ParamField path="subscribeFn" type="(obs: SubscriptionObserver<T>) => Teardown" required>
+  The function that implements the Observable's behaviour. It runs once per `subscribe()` call and receives a `SubscriptionObserver` with `next`, `error`, and `complete` methods. It must return a `Teardown` value (or nothing) for cleanup.
+</ParamField>
+
+<Note>
+  Throws `TypeError` if `subscribeFn` is not a function, or if `Observable` is called without `new`.
+</Note>
+
+### Constructor examples
+
+<CodeGroup>
+
+```typescript DOM events
+const clicks = new Observable<MouseEvent>((observer) => {
+  const handler = (event: MouseEvent) => observer.next(event);
+  button.addEventListener("click", handler);
+  return () => button.removeEventListener("click", handler);
+});
+
+// Auto-cleanup when leaving scope
+using subscription = clicks.subscribe((event) => {
+  console.log("Clicked at", event.clientX, event.clientY);
+});
+```
+
+```typescript HTTP fetch
+const request = new Observable<unknown>((observer) => {
+  const controller = new AbortController();
+
+  fetch("/api/data", { signal: controller.signal })
+    .then((res) => res.json())
+    .then((data) => {
+      observer.next(data);
+      observer.complete();
+    })
+    .catch((err) => observer.error(err));
+
+  return () => controller.abort();
+});
+```
+
+```typescript Timer
+const ticker = new Observable<number>((observer) => {
+  let count = 0;
+  const id = setInterval(() => observer.next(count++), 1000);
+  return () => clearInterval(id);
+});
+```
+
+</CodeGroup>
+
+---
+
+## Static methods
+
+### `Observable.of`
+
+```typescript
+static of<T>(...items: T[]): Observable<T>
+```
+
+Creates an Observable that **synchronously** emits every argument in order, then completes. No errors are ever emitted. This is the Observable equivalent of `Array.of()`.
+
+<ParamField path="...items" type="T[]" required>
+  Values to emit. Any number of arguments is accepted, including zero (which produces an immediately-completing empty Observable).
+</ParamField>
+
+```typescript
+Observable.of(1, 2, 3).subscribe({
+  next: (val) => console.log(val), // 1, 2, 3
+  complete: () => console.log("Done!"),
+});
+```
+
+### `Observable.from`
+
+```typescript
+static from<T>(
+  input:
+    | SpecObservable<T>     // anything with [Symbol.observable]()
+    | Iterable<T>           // Array, Set, Map, generator, string, …
+    | AsyncIterable<T>      // async generator, ReadableStream, …
+    | PromiseLike<T>        // Promise or thenable
+    | ArrayLike<T>,         // anything with .length and numeric indices
+): Observable<T>
+```
+
+Converts many kinds of input into an Observable. What happens depends on the input:
+
+| Input kind | Behaviour |
+|---|---|
+| `[Symbol.observable]()` | Delegates to that implementation's `subscribe` |
+| `Promise` / thenable | Emits the resolved value, then completes; rejects become errors |
+| `Array` / `ArrayLike` | Synchronously emits all items, then completes |
+| `Set` / `Map` | Synchronously emits all entries, then completes |
+| `Iterable` | Synchronously iterates; iterator errors become Observable errors |
+| `AsyncIterable` | Emits values as they arrive; iteration errors become Observable errors |
+
+<ParamField path="input" type="SpecObservable<T> | Iterable<T> | AsyncIterable<T> | PromiseLike<T> | ArrayLike<T>" required>
+  The value to convert. Must not be `null` or `undefined`.
+</ParamField>
+
+<Note>
+  Throws `TypeError` when input is `null`, `undefined`, or not convertible (not an Observable-like, iterable, async iterable, promise, or array-like).
+</Note>
+
+<CodeGroup>
+
+```typescript From array
+Observable.from([1, 2, 3]).subscribe({
+  next: (val) => console.log(val), // 1, 2, 3
+});
+```
+
+```typescript From Promise
+Observable.from(fetch("/api/data").then((r) => r.json())).subscribe({
+  next: (data) => console.log(data),
+  error: (err) => console.error(err),
+});
+```
+
+```typescript From async generator
+async function* pages() {
+  let cursor = 0;
+  while (true) {
+    const res = await fetch(`/api/items?cursor=${cursor}`);
+    const { items, next } = await res.json();
+    yield* items;
+    if (!next) break;
+    cursor = next;
+  }
+}
+
+Observable.from(pages()).subscribe({
+  next: (item) => console.log(item),
+  complete: () => console.log("All pages fetched"),
+});
+```
+
+```typescript From Observable-like
+// Any object with [Symbol.observable]() works — RxJS, etc.
+const foreign = {
+  [Symbol.observable]() {
+    return {
+      subscribe(observer: { next?: (v: string) => void; complete?: () => void }) {
+        observer.next?.("hello");
+        observer.complete?.();
+        return { unsubscribe() {} };
+      },
+    };
+  },
+};
+
+Observable.from(foreign).subscribe({
+  next: (val) => console.log(val), // "hello"
+});
+```
+
+</CodeGroup>
+
+### `Observable.pull` (static)
+
+```typescript
+static pull<T>(
+  observable: SpecObservable<T>,
+  opts?: {
+    strategy?: QueuingStrategy<T | ObservableError>;
+    throwError?: boolean;
+  },
+): AsyncGenerator<T>
+```
+
+The static version of the instance `pull()` method. Converts any Observable-like source into an `AsyncGenerator` backed by a `ReadableStream` for backpressure control. See the [instance `pull()`](#pull) section for full details.
+
+---
+
+## Instance methods
+
+### `subscribe` (observer overload)
+
+```typescript
+subscribe(
+  observer: Observer<T>,
+  opts?: { signal?: AbortSignal },
+): Subscription
+```
+
+Starts the Observable and delivers values to `observer`. Returns a `Subscription` you can use to cancel.
+
+<ParamField path="observer" type="Observer<T>" required>
+  An object with optional `next`, `error`, `complete`, and `start` callbacks. All callbacks are optional; missing ones are silently skipped.
+</ParamField>
+
+<ParamField path="opts.signal" type="AbortSignal">
+  When provided, the subscription is automatically cancelled when the signal fires. If the signal is already aborted when `subscribe` is called, the subscription closes immediately without invoking the subscriber function.
+</ParamField>
+
+### `subscribe` (callback overload)
+
+```typescript
+subscribe(
+  next: (value: T) => void,
+  error?: (err: unknown) => void,
+  complete?: () => void,
+  opts?: { signal?: AbortSignal },
+): Subscription
+```
+
+Convenience overload. Wraps the callbacks into an `Observer` object internally; behaviour is identical to the observer overload.
+
+<ParamField path="next" type="(value: T) => void" required>
+  Called for each emitted value.
+</ParamField>
+
+<ParamField path="error" type="(err: unknown) => void">
+  Called when the source errors. If omitted, unhandled errors surface through `queueMicrotask` (equivalent to an unhandled Promise rejection).
+</ParamField>
+
+<ParamField path="complete" type="() => void">
+  Called once after the source signals completion. Never called after `error`.
+</ParamField>
+
+<ParamField path="opts.signal" type="AbortSignal">
+  Optional AbortSignal for external cancellation.
+</ParamField>
+
+<CodeGroup>
+
+```typescript Observer object
+const sub = observable.subscribe({
+  start(subscription) {
+    // Called immediately with the Subscription before any values arrive.
+    // Use it to store the subscription or cancel before the subscriber runs.
+    console.log("Started:", !subscription.closed);
+  },
+  next(value) { console.log("Received:", value); },
+  error(err) { console.error("Error:", err); },
+  complete() { console.log("Done!"); },
+});
+
+// Cancel whenever you need to
+sub.unsubscribe();
+```
+
+```typescript Callback form
+const sub = observable.subscribe(
+  (value) => console.log("Received:", value),
+  (err) => console.error("Error:", err),
+  () => console.log("Done!"),
+);
+```
+
+```typescript using block (auto-cleanup)
+{
+  using sub = observable.subscribe((value) => console.log(value));
+  // sub.unsubscribe() is called automatically at block exit
+}
+```
+
+```typescript AbortSignal
+const controller = new AbortController();
+
+observable.subscribe(
+  { next: (v) => console.log(v) },
+  { signal: controller.signal },
+);
+
+// Cancel from outside
+setTimeout(() => controller.abort(), 5000);
+```
+
+</CodeGroup>
+
+<Warning>
+  Infinite Observables (timers, DOM events, WebSockets) never complete on their own. Always cancel them with `unsubscribe()`, a `using` block, or an `AbortSignal` when you no longer need them.
+</Warning>
+
+---
+
+### `forEach`
+
+```typescript
+forEach(
+  callback: (value: T, index: number) => void,
+  opts?: { signal?: AbortSignal },
+): Promise<void>
+```
+
+Visits every value emitted by the Observable and returns a `Promise` that resolves when the source completes. If `callback` throws, the Promise rejects and the subscription is cancelled immediately.
+
+Use `forEach` when you want Promise-style completion semantics. For finer backpressure control, use `pull()` or `for await...of` instead.
+
+<ParamField path="callback" type="(value: T, index: number) => void" required>
+  Function called for each emitted value. Receives the value and a zero-based index. Throwing from this function rejects the returned Promise and cancels the subscription.
+</ParamField>
+
+<ParamField path="opts.signal" type="AbortSignal">
+  Optional AbortSignal to cancel the traversal before the source completes. The Promise rejects with the signal's `reason`.
+</ParamField>
+
+```typescript lines
+await Observable.of("a", "b", "c").forEach((value, index) => {
+  console.log(index, value);
+});
+// 0 "a"
+// 1 "b"
+// 2 "c"
+```
+
+```typescript lines
+// Cancel early with an AbortSignal
+const controller = new AbortController();
+
+const done = Observable.from(liveStream).forEach(
+  (value) => {
+    if (value === "stop") controller.abort(new Error("Stopped early"));
+    else process(value);
+  },
+  { signal: controller.signal },
+);
+
+await done.catch((err) => console.error("Stopped:", err));
+```
+
+---
+
+### `pull`
+
+```typescript
+pull(opts?: {
+  strategy?: QueuingStrategy<T | ObservableError>;
+  throwError?: true;
+}): AsyncGenerator<T>
+
+pull(opts?: {
+  strategy?: QueuingStrategy<T | ObservableError>;
+  throwError?: false;
+}): AsyncGenerator<T | ObservableError>
+```
+
+Converts the Observable into an `AsyncGenerator` with **backpressure control** via an internal `ReadableStream`. Use this when the producer can emit faster than the consumer processes values and you want to avoid unbounded memory growth.
+
+Errors from the source are sent **through the value channel** as `ObservableError` objects (then re-thrown by default) rather than through the stream's error mechanism. This guarantees all values buffered before the error are yielded to the consumer in order before the error is thrown.
+
+<ParamField path="opts.strategy" type="QueuingStrategy<T | ObservableError>">
+  A `QueuingStrategy` — typically `{ highWaterMark: number }` — controlling how many items can accumulate in the internal buffer before the producer is paused. Defaults to `{ highWaterMark: 64 }`.
+</ParamField>
+
+<ParamField path="opts.throwError" type="boolean" default="true">
+  When `true` (default), `ObservableError` values in the stream are re-thrown so consumers see a normal thrown error. When `false`, `ObservableError` objects are yielded as values for custom error-recovery pipelines.
+</ParamField>
+
+<CodeGroup>
+
+```typescript Basic pull
+const numbers = Observable.of(1, 2, 3, 4, 5);
+
+for await (const value of numbers.pull()) {
+  console.log(value);
+  await delay(100); // slow consumer — producer pauses when buffer fills
+}
+```
+
+```typescript Custom buffer size
+// Limit to 5 items in the buffer; producer pauses when full
+for await (const value of largeDataStream.pull({
+  strategy: { highWaterMark: 5 },
+})) {
+  await processLargeItem(value);
+}
+```
+
+```typescript Error recovery (ignoreError: false)
+for await (const item of source.pull({ throwError: false })) {
+  if (item instanceof ObservableError) {
+    console.warn("Recoverable error:", item.cause);
+    continue;
+  }
+  process(item);
+}
+```
+
+</CodeGroup>
+
+---
+
+### `[Symbol.asyncIterator]`
+
+```typescript
+[Symbol.asyncIterator](): AsyncIterator<T>
+```
+
+Enables `for await...of` directly on an Observable. Internally delegates to `pull()` with the default buffer size of 64 items.
+
+```typescript lines
+const observable = Observable.of(1, 2, 3);
+
+for await (const value of observable) {
+  console.log(value); // 1, 2, 3
+}
+```
+
+<Tip>
+  If you need to tune the buffer size or control backpressure precisely, call `.pull({ strategy: { highWaterMark: n } })` explicitly instead of relying on `for await...of`.
+</Tip>
+
+---
+
+### `[Symbol.observable]`
+
+```typescript
+[Symbol.observable](): Observable<T>
+```
+
+Returns `this`. Other libraries and utilities that recognise the TC39 Observable protocol (RxJS, any `Observable.from()` implementation) will call this method to obtain a subscribable source. Having it on `Observable` instances makes them interoperable without wrapping.
+
+```typescript
+// Observable.from() calls [Symbol.observable]() internally
+const obs = Observable.of(1, 2, 3);
+const same = Observable.from(obs); // delegates via [Symbol.observable]()
+
+// Any interop-aware library can consume the Observable
+const rxjsCompat = rxjsFrom(obs); // works transparently
+```

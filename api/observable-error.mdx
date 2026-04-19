@@ -1,0 +1,313 @@
+---
+title: "ObservableError — typed stream error values"
+description: "API reference for ObservableError and helper functions for wrapping, detecting, and asserting on errors that travel as values through Observable pipelines."
+---
+
+`ObservableError` is the library's mechanism for keeping a pipeline alive after a failure. In the default `pass-through` error mode, an operator that throws does not terminate the stream—instead it wraps the failure as an `ObservableError` value and passes it downstream as ordinary data. Later stages can recover, log, skip, or rethrow it. This is the pattern that lets one bad item in a long stream fail gracefully without silently swallowing the error or killing everything downstream of it.
+
+## `ObservableError`
+
+```typescript
+class ObservableError extends AggregateError
+```
+
+Extends the standard `AggregateError`, which means it holds an array of underlying `Error` objects at `errors`, a `message` string, and a `cause`. On top of that it adds three fields that describe where and why the failure happened in a pipeline: `operator`, `value`, and `tip`.
+
+### Constructor
+
+```typescript
+new ObservableError(
+  errors: Error | Error[] | unknown | unknown[],
+  message: string,
+  options?: {
+    operator?: string;
+    value?: unknown;
+    cause?: unknown;
+    tip?: unknown;
+  }
+)
+```
+
+You rarely need to call this directly. Use `ObservableError.from()` when converting arbitrary thrown values, or let operators create errors automatically in `pass-through` mode.
+
+<ParamField path="errors" type="Error | Error[] | unknown | unknown[]" required>
+  One or more underlying failures. Non-`Error` values are automatically converted to `Error` objects via `String(value)`.
+</ParamField>
+
+<ParamField path="message" type="string" required>
+  Human-readable description of the failure.
+</ParamField>
+
+<ParamField path="options.operator" type="string">
+  The name of the operator that wrapped this error. Set automatically by `createOperator` and `createStatefulOperator` based on the `name` option you provide.
+</ParamField>
+
+<ParamField path="options.value" type="unknown">
+  The input chunk that was being processed when the failure occurred. Useful for debugging which item in the stream caused the problem.
+</ParamField>
+
+<ParamField path="options.cause" type="unknown">
+  The original thrown value, forwarded to `AggregateError`'s `cause` option. Available as `err.cause`.
+</ParamField>
+
+<ParamField path="options.tip" type="unknown">
+  An optional debugging hint. Displayed by `toString()` as a final line to guide recovery.
+</ParamField>
+
+### Properties
+
+<ResponseField name="operator" type="string | undefined">
+  Name of the operator stage that created this error. Populated automatically when operators use the `name` option in `createOperator` or `createStatefulOperator`.
+</ResponseField>
+
+<ResponseField name="value" type="unknown">
+  The source chunk that triggered the failure. `undefined` if not set.
+</ResponseField>
+
+<ResponseField name="tip" type="unknown">
+  Optional debugging hint attached by the operator or by `ObservableError.from()`. `undefined` if not set.
+</ResponseField>
+
+### Methods
+
+<ResponseField name="toString()" type="string">
+  Returns a formatted multi-line string showing the error name, message, operator (if set), the failing value (if set, truncated to 100 characters for objects), each underlying error, and the tip (if set).
+
+  ```typescript
+  const err = new ObservableError(
+    new TypeError('not a number'),
+    'Conversion failed',
+    { operator: 'toNumber', value: 'abc', tip: 'Ensure input is numeric.' },
+  );
+
+  console.log(err.toString());
+  // ObservableError: Conversion failed
+  //   in operator: toNumber
+  //   processing value: abc
+  //   with errors:
+  //     1) TypeError: not a number
+  //   tip: Ensure input is numeric.
+  ```
+</ResponseField>
+
+### Static method: `ObservableError.from()`
+
+```typescript
+static from(
+  error: unknown,
+  operator?: string,
+  value?: unknown,
+  tip?: unknown,
+): ObservableError
+```
+
+Converts any thrown value into an `ObservableError`. This is the standard way to wrap errors caught in `try/catch` blocks inside custom operators.
+
+- If `error` is already an `ObservableError` **without** an `operator` set and you pass a new `operator`, a new `ObservableError` is returned with the operator field filled in while preserving all other fields.
+- If `error` is already an `ObservableError` **with** an `operator`, it is returned as-is—the original attribution is preserved.
+- Otherwise a new `ObservableError` is created from the thrown value.
+
+<ParamField path="error" type="unknown" required>
+  The caught value to wrap. Can be an `Error`, a primitive, or another `ObservableError`.
+</ParamField>
+
+<ParamField path="operator" type="string">
+  Label for the operator stage that caught the error.
+</ParamField>
+
+<ParamField path="value" type="unknown">
+  The input chunk being processed when the error was caught.
+</ParamField>
+
+<ParamField path="tip" type="unknown">
+  Optional hint to attach to the wrapped error.
+</ParamField>
+
+```typescript
+const safe = createOperator<string, number>({
+  name: 'parseNumber',
+  errorMode: 'pass-through',
+  transform(value, controller) {
+    const n = Number(value);
+    if (Number.isNaN(n)) throw new TypeError(`"${value}" is not a number`);
+    controller.enqueue(n);
+  },
+});
+
+// Internally, when the transform throws, the operator calls:
+// ObservableError.from(err, 'operator:parseNumber', value)
+```
+
+---
+
+## `isObservableError<T>()`
+
+```typescript
+function isObservableError<T = unknown>(
+  value: T | ObservableError,
+): value is ObservableError
+```
+
+A type predicate that returns `true` when `value` is an instance of `ObservableError`. Equivalent to `value instanceof ObservableError` but narrows the TypeScript type and aligns with the library's functional style.
+
+Use this for explicit branching when you want to handle both success and failure cases in the same code path.
+
+### Parameters
+
+<ParamField path="value" type="T | ObservableError" required>
+  Any value that might be an `ObservableError`, including `null`, `undefined`, or primitives—all of which return `false`.
+</ParamField>
+
+### Returns
+
+`value is ObservableError` — `true` when the value is an `ObservableError`, `false` otherwise. TypeScript narrows the type accordingly in both branches.
+
+### Usage
+
+<CodeGroup>
+
+```typescript Branching on success vs. failure
+function processItem<T>(item: T | ObservableError) {
+  if (isObservableError(item)) {
+    console.error('Failed on value:', item.value, '—', item.message);
+    return null;
+  }
+
+  // TypeScript knows item is T here
+  return transform(item);
+}
+```
+
+```typescript Filtering errors from a collection
+const results: (User | ObservableError)[] = await collectAll(stream);
+
+const errors  = results.filter(isObservableError);
+const users   = results.filter((x): x is User => !isObservableError(x));
+
+if (errors.length > 0) {
+  console.error(`${errors.length} items failed:`, errors);
+}
+```
+
+```typescript Passing errors through in a custom operator
+const safeUpperCase = createOperator<string | ObservableError, string>({
+  name: 'safeUpperCase',
+  errorMode: 'manual',
+  transform(value, controller) {
+    if (isObservableError(value)) {
+      // Pass the error through unchanged
+      controller.enqueue(value as unknown as string);
+      return;
+    }
+    controller.enqueue(value.toUpperCase());
+  },
+});
+```
+
+</CodeGroup>
+
+---
+
+## `assertObservableError<T>()`
+
+```typescript
+function assertObservableError<T>(
+  value: T | ObservableError,
+  obs?: SpecObserver<T>,
+): asserts value is T
+```
+
+An assertion function that throws if `value` is an `ObservableError`, and narrows the type to `T` if it is not. Use it as an early guard when you expect the value to be valid data and want the program to stop immediately if it is not.
+
+If you provide the optional `obs` observer, its `error()` callback runs before the error is re-thrown, giving you a chance to report the failure without disrupting the assertion semantics.
+
+### Parameters
+
+<ParamField path="value" type="T | ObservableError" required>
+  The value to assert is not an `ObservableError`. If it is, the function throws.
+</ParamField>
+
+<ParamField path="obs" type="SpecObserver<T>">
+  Optional observer. When provided and `value` is an `ObservableError`, `obs.error(value)` is called before the error is thrown. If the observer's `error` callback itself throws, that secondary error is logged to `console.error` and the original `ObservableError` is still thrown.
+</ParamField>
+
+### Returns
+
+`void`. TypeScript's assertion function narrowing automatically types `value` as `T` after the call.
+
+### Usage
+
+<CodeGroup>
+
+```typescript Early exit guard
+function processUser(result: User | ObservableError): string {
+  assertObservableError(result);
+
+  // TypeScript now knows result is User
+  return result.name.toUpperCase();
+}
+```
+
+```typescript With observer callback
+const result: Response | ObservableError = await fetchData();
+
+assertObservableError(result, {
+  error(err) {
+    // Report before rethrowing
+    telemetry.captureError(err, { operator: err.operator, value: err.value });
+  },
+});
+
+// result is Response here — safe to use
+console.log(result.status);
+```
+
+</CodeGroup>
+
+<Note>
+  `assertObservableError` is the stricter companion to `isObservableError`. Use `isObservableError` when you need to handle both branches. Use `assertObservableError` when an error at that point is truly unexpected and should halt execution.
+</Note>
+
+---
+
+## How errors flow through pipelines
+
+In `pass-through` mode (the default for `createOperator` and `createStatefulOperator`), errors do not propagate via the Observable's error channel. Instead they travel as `ObservableError` values in the data channel. This means:
+
+1. A single bad item does not terminate the stream.
+2. Downstream operators that check for `ObservableError` (like the built-in `catchErrors`) can recover, transform, or collect failures.
+3. Operators that do not handle `ObservableError` pass the wrapped error on unchanged.
+
+```text
+source value  → operator throws   → ObservableError travels downstream
+source value  → operator succeeds → transformed value travels downstream
+```
+
+```typescript
+import { pipe, Observable } from '@okikio/observables';
+import { map, filter } from '@okikio/observables/operators';
+
+const parseJson = createOperator<string, unknown>({
+  name: 'parseJson',
+  errorMode: 'pass-through',
+  transform(value, controller) {
+    controller.enqueue(JSON.parse(value)); // throws on bad JSON
+  },
+});
+
+pipe(
+  Observable.from(['{"ok":true}', 'not json', '{"ok":false}']),
+  parseJson,
+).subscribe({
+  next(item) {
+    if (isObservableError(item)) {
+      console.warn('Skipping bad item:', item.message);
+      return;
+    }
+    console.log('Parsed:', item);
+  },
+});
+// Parsed: { ok: true }
+// Skipping bad item: Unexpected token 'o', "not json" is not valid JSON
+// Parsed: { ok: false }
+```

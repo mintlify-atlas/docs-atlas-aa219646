@@ -1,0 +1,232 @@
+---
+title: "pipe() — composing Observable operators"
+description: "Reference for the pipe() function that chains up to 19 type-safe operators on an Observable source using ReadableStream for concurrent execution."
+---
+
+`pipe()` is the primary way to build transformation pipelines in `@okikio/observables`. It takes a source Observable and a chain of operator functions, threads them together through an internal `ReadableStream`, and returns a new `Observable` that emits the transformed values. Operators run concurrently through stream composition rather than serially, which allows backpressure to propagate naturally from a slow consumer back through the entire chain.
+
+Reading a `pipe()` call is the async analogue of reading a chained array method call: `pipe(source, map(…), filter(…), take(…))` is the time-based equivalent of `array.map(…).filter(…).slice(0, n)`. Each operator receives a `ReadableStream`, transforms its chunks, and returns a new `ReadableStream` for the next stage.
+
+---
+
+## Signature
+
+`pipe()` is overloaded for zero through nineteen operators with full TypeScript inference at every position. The zero-operator overload returns the source as-is; each additional overload threads the output type of the previous operator into the input of the next.
+
+```typescript
+// 0 operators — identity
+function pipe<T>(source: SpecObservable<T>): Observable<T>
+
+// 1 operator
+function pipe<T, A>(
+  source: SpecObservable<T>,
+  op1: Operator<T | ObservableError, A>,
+): Observable<A>
+
+// 2 operators
+function pipe<T, A, B>(
+  source: SpecObservable<T>,
+  op1: Operator<T | ObservableError, A>,
+  op2: Operator<A, B>,
+): Observable<B>
+
+// … up to 19 operators
+function pipe<T, A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S>(
+  source: SpecObservable<T>,
+  op1:  Operator<T | ObservableError, A>,
+  op2:  Operator<A, B>,
+  // … op3 through op18 …
+  op19: Operator<R, S>,
+): Observable<S>
+```
+
+The `Operator<In, Out>` type is:
+
+```typescript
+type Operator<In, Out> = (stream: ReadableStream<In>) => ReadableStream<Out>
+```
+
+An operator is a function that receives a `ReadableStream` and returns a new `ReadableStream`. All built-in operators (`map`, `filter`, `take`, etc.) follow this shape.
+
+---
+
+## Parameters
+
+<ParamField path="source" type="SpecObservable<T>" required>
+  The Observable (or any object with `[Symbol.observable]()`) to use as the pipeline source. Must implement the Observable protocol — `pipe()` throws `TypeError` if `source[Symbol.observable]` is not a function.
+</ParamField>
+
+<ParamField path="op1" type="Operator<T | ObservableError, A>">
+  The first operator. Note that the first operator's input type includes `ObservableError` because errors from the source flow as values through the stream rather than terminating it immediately. Built-in error operators such as `catchError` and `ignoreError` handle this union.
+</ParamField>
+
+<ParamField path="op2…op19" type="Operator<PrevOut, NextOut>">
+  Subsequent operators. Each operator's input type is the output type of the previous one; TypeScript infers the chain automatically. Operators beyond the first do not receive `ObservableError` in their input unless a prior operator introduces it.
+</ParamField>
+
+---
+
+## Return value
+
+`pipe()` returns a new `Observable<Out>` where `Out` is the output type of the last operator (or `T` when no operators are provided). Subscribing to the returned Observable:
+
+1. Subscribes to `source` via `pull()` with error-pass-through enabled.
+2. Converts the resulting `AsyncGenerator` to a `ReadableStream`.
+3. Applies each operator in order via `ReadableStream.pipeThrough()`.
+4. Reads the final stream and forwards values to the subscriber's `next` / `complete` / `error` callbacks.
+
+The subscription is cleaned up — and the internal reader cancelled — when the subscriber unsubscribes, the source completes, or an unhandled error propagates.
+
+---
+
+## How `ObservableError` flows through the pipeline
+
+When the source Observable calls `observer.error(err)`, the error is **wrapped in an `ObservableError` value** and enqueued into the first stream rather than terminating the stream immediately. This ensures any values buffered before the error are processed in order.
+
+The first operator always receives `T | ObservableError` in its input type. Later operators see only the output type of the previous stage, unless an operator re-introduces `ObservableError` (for example, a `catchError` that passes errors through on certain conditions).
+
+If no operator handles the `ObservableError`, it exits the final stream, `pipe()`'s internal reader detects it, and forwards it to `observer.error()` on the returned Observable's subscriber, which closes the subscription.
+
+<CodeGroup>
+
+```typescript Passing errors through
+import { pipe, filter, map } from "@okikio/observables";
+
+// Errors from source flow to the subscriber's error callback
+const result = pipe(
+  unreliableSource,
+  filter((value) => value > 0),
+  map((value) => value * 2),
+);
+
+result.subscribe({
+  next: (v) => console.log(v),
+  error: (err) => console.error("Pipeline failed:", err),
+});
+```
+
+```typescript Recovering from errors with catchError
+import { pipe, catchError, map } from "@okikio/observables";
+
+const resilient = pipe(
+  unreliableSource,
+  catchError((_err) => Observable.of(0)), // replace error with fallback value
+  map((value) => value * 10),
+);
+```
+
+</CodeGroup>
+
+---
+
+## Examples
+
+### Single operator
+
+```typescript
+import { pipe, map } from "@okikio/observables";
+
+const doubled = pipe(
+  Observable.of(1, 2, 3),
+  map((value) => value * 2),
+);
+
+doubled.subscribe((v) => console.log(v));
+// 2
+// 4
+// 6
+```
+
+### Three operators
+
+```typescript lines
+import { pipe, filter, map, take } from "@okikio/observables";
+
+const result = pipe(
+  Observable.of(1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
+  filter((value) => value % 2 === 0), // keep even numbers: 2, 4, 6, 8, 10
+  map((value) => value * value),      // square them: 4, 16, 36, 64, 100
+  take(3),                            // first three: 4, 16, 36
+);
+
+result.subscribe((v) => console.log(v));
+// 4
+// 16
+// 36
+```
+
+### Complex pipeline
+
+```typescript lines
+import { pipe, map, filter, debounce, switchMap, catchError } from "@okikio/observables";
+
+const searchResults = pipe(
+  fromEvent<InputEvent>(searchInput, "input"),
+  map((event) => (event.target as HTMLInputElement).value.trim()),
+  filter((query) => query.length > 2),
+  debounce(300),
+  switchMap((query) =>
+    Observable.from(
+      fetch(`/api/search?q=${encodeURIComponent(query)}`).then((r) => r.json()),
+    )
+  ),
+  catchError((err) => {
+    console.error("Search failed:", err);
+    return Observable.of([]);
+  }),
+);
+
+searchResults.subscribe((results) => renderResults(results));
+```
+
+---
+
+## The 19-operator limit
+
+`pipe()` has typed overloads for zero through nineteen operators. Passing more than nineteen operators throws at runtime:
+
+```text
+Error: pipe: Too many operators (maximum 19).
+```
+
+TypeScript will also lose inference beyond position nineteen and fall back to `unknown` types. When you need more than nineteen operators, split the pipeline into named intermediate Observables:
+
+```typescript lines
+import { pipe, map, filter, take, debounce } from "@okikio/observables";
+
+// Split long pipelines at a logical boundary
+const normalized = pipe(
+  rawSource,
+  map((v) => v.trim()),
+  filter((v) => v.length > 0),
+  debounce(100),
+  // … up to 19 total
+);
+
+const processed = pipe(
+  normalized,
+  map((v) => parse(v)),
+  filter((v) => v !== null),
+  // … up to 19 total
+);
+
+processed.subscribe(handleResult);
+```
+
+<Tip>
+  Splitting long pipelines at meaningful semantic boundaries — normalisation, parsing, enrichment, presentation — also improves readability and testability. Each named intermediate is itself a subscribable Observable you can test in isolation.
+</Tip>
+
+---
+
+## Stream-backed, concurrent execution
+
+Internally, `pipe()` converts the source Observable to a `ReadableStream` before applying operators. This means:
+
+- **Operators run concurrently** through stream composition, not sequentially as callbacks.
+- **Backpressure propagates** from a slow consumer all the way back to the source through the `ReadableStream` queuing strategy.
+- The internal buffer used by `pull()` (called with `throwError: false`) defaults to `highWaterMark: 64`. If your operators or consumers are slow, the producer will pause once 64 items accumulate.
+
+<Note>
+  Because `pipe()` uses `ReadableStream` internally, it requires an environment that supports the Streams API (all modern browsers, Node.js 18+, Deno, and Bun). Environments without a native Streams implementation need a polyfill.
+</Note>
